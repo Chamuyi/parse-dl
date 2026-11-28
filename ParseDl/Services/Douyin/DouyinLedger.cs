@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -42,22 +44,55 @@ public sealed class DouyinDownloadRecord
 /// **粒度是「作品」而不是「文件」**（键 = aweme_id）：一条图文里少下了一张图，
 /// 整条作品也算已下载，这样「跳过已下载 N 个」的数字才和作品数对得上。
 ///
-/// 相对浏览器形态的改动：存文件（&lt;数据目录&gt;\douyin_downloaded.json）而不是
-/// localStorage；形状校验（读到坏数据整份丢弃）；v3 起记录时间/标题/作者/状态/任务 id；
-/// 按条数上限丢最旧（不按当前列表裁剪 —— 那会让历史凭空消失）。
+/// ### 为什么从 JSON 对象改成 JSONL（2026-11-29）
+///
+/// 旧实现把全部记录塞进一个 JSON 对象的 `items` 里，**每次改动都整份序列化 + 覆盖重写**：
+/// 改动量 1 条和 20000 条成本一样。实测 20000 条 / 6.2 MB 时，批量抓 300 个作品
+/// （每个作品约 3.2 个文件，`Advance` 每个完成事件触发一次）累计落盘 1.9~5.9 GB，
+/// 且整个序列化在 `lock(_gate)` 内完成 —— 期间台账对外完全锁死，界面上所有
+/// `Contains()` 都得排队。
+///
+/// 用户裁定「台账不做定期清理、长期累积」（2026-11-29），所以还删掉了原来
+/// `MaxRecords = 20000` 的裁剪 —— 一年约 40 万条，按旧写法单次落盘就是 124 MB，
+/// 批量一次 2~5 GB。**只压频率（防抖）救不了这个问题，必须换增量格式。**
+///
+/// 现方案：一行一条 JSON（JSONL），追加写。
+///   · **写入 O(1)**：一次 `FileMode.Append` 只写改动的那几条（实测约 184 B/行），
+///     与台账总大小完全无关；
+///   · **last-write-wins**：同一作品状态变了就再追加一行，读取时后出现的覆盖先出现的；
+///   · **删除用 tombstone**：JSONL 没法从中间删行，写 `{"id":…,"_del":true}`，读时跳过；
+///   · **压实**：追加必然留下历史行，启动时若「总行数 &gt; 存活记录数 × <see cref="CompactFactor"/>」
+///     就整份重写一次（写 `.tmp` → 校验行数 → 才 Move，中途断掉原文件不受影响）。
+///
+/// 崩溃只会让**最后半行**不完整，解析时跳过坏行即可，不会整份丢。
+/// 首次启动自动迁移旧 `.json`，旧文件改名为 `.bak_migrated_时间` 留底。
 /// </summary>
 public sealed class DouyinLedger
 {
-    public const string FileName = "douyin_downloaded.json";
+    public const string FileName = "douyin_downloaded.jsonl";
+    /// <summary>迁移前的旧文件名（JSON 对象形态）。只在首次迁移时读一次。</summary>
+    public const string LegacyFileName = "douyin_downloaded.json";
     public const int FormatVersion = 3;
-    /// <summary>记录条数上限（超出丢最旧）。实测重度用户 5215 条，取 20000。</summary>
-    public const int MaxRecords = 20000;
+
+    /// <summary>
+    /// 压实阈值：总行数超过「存活记录数 × 该倍数」时，启动时整份重写一遍。
+    /// 数字越大 → 读得越慢但压实越少；越低 → 文件更小但压得更勤。
+    /// </summary>
+    public const int CompactFactor = 3;
 
     private readonly object _gate = new();
     private Dictionary<string, DouyinDownloadRecord> _records = new();
     private bool _loaded;
 
     public string FilePath => Path.Combine(AppPaths.DataDir, FileName);
+    private static string LegacyPath => Path.Combine(AppPaths.DataDir, LegacyFileName);
+
+    /// <summary>写行用的序列化参数：不缩进（JSONL 一行一条），中文不转义（省 ~40% 体积）。</summary>
+    private static readonly JsonSerializerOptions LineOpts = new()
+    {
+        WriteIndented = false,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
 
     public bool Loaded { get { lock (_gate) return _loaded; } }
 
@@ -142,8 +177,38 @@ public sealed class DouyinLedger
         _loaded = true;
         try
         {
-            if (!File.Exists(FilePath)) return;
-            _records = Decode(File.ReadAllText(FilePath));
+            if (File.Exists(FilePath))
+            {
+                var (map, lines) = ReadJsonLines(FilePath);
+                _records = map;
+                // 追加写会留下历史行（同一 id 的多条状态 + tombstone）。
+                // 行数膨胀到存活记录数的 CompactFactor 倍以上就压一次。
+                if (NeedsCompact(lines, _records.Count))
+                {
+                    Aria2Engine.Log($"[抖音台账] 需要压实：{lines} 行 / 存活 {_records.Count} 条");
+                    Compact();
+                }
+                return;
+            }
+
+            // 首次运行新版本：把旧 JSON 对象迁移成 JSONL。
+            if (File.Exists(LegacyPath))
+            {
+                _records = Decode(File.ReadAllText(LegacyPath));
+                if (Rewrite())
+                {
+                    try
+                    {
+                        var bak = LegacyPath + ".bak_migrated_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                        File.Move(LegacyPath, bak, overwrite: false);
+                        Aria2Engine.Log($"[抖音台账] 已迁移为 JSONL：{_records.Count} 条；旧文件留存为 {Path.GetFileName(bak)}");
+                    }
+                    catch (Exception ex)
+                    {
+                        Aria2Engine.Log("[抖音台账] 旧文件改名失败（迁移已成功，不影响使用）：" + ex.Message);
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -152,7 +217,211 @@ public sealed class DouyinLedger
         }
     }
 
-    /// <summary>解析台账：v3 / v2 / v1 都认；形状不对整份丢弃。</summary>
+    // ── JSONL 读 ─────────────────────────────────────────────
+
+    /// <summary>
+    /// 扫一遍 JSONL。**后出现的行覆盖先出现的**（last-write-wins），
+    /// `_del` 行把该 id 从结果里去掉。坏行（崩溃留下的半行）跳过，不影响其他行。
+    /// 返回（映射表, 实际行数）—— 行数用来判压实。
+    /// </summary>
+    internal static (Dictionary<string, DouyinDownloadRecord> Map, int Lines) ReadJsonLines(string path)
+    {
+        var map = new Dictionary<string, DouyinDownloadRecord>();
+        var lines = 0;
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var reader = new StreamReader(fs, Encoding.UTF8);
+        string? line;
+        while ((line = reader.ReadLine()) is not null)
+        {
+            if (line.Length == 0) continue;
+            lines++;
+            try
+            {
+                if (JsonNode.Parse(line) is not JsonObject o) continue;
+                var id = Str(o["id"]);
+                if (string.IsNullOrEmpty(id)) continue;
+
+                // tombstone：这条作品被删了
+                if (o["_del"] is JsonValue dv && dv.TryGetValue<bool>(out var del) && del)
+                {
+                    map.Remove(id);
+                    continue;
+                }
+
+                var f = o["f"] as JsonArray;
+                var t = o["t"];
+                map[id] = new DouyinDownloadRecord
+                {
+                    AwemeId = id,
+                    At = t is null ? null : (long.TryParse(t.ToString(), out var at) ? at : null),
+                    Title = Str(o["text"]),
+                    Author = Str(o["user"]),
+                    // Done 是缺省态，不写 s 字段
+                    State = (o["s"]?.ToString() == "pending") ? DouyinLedgerState.Pending : DouyinLedgerState.Done,
+                    Dir = Str(o["d"]),
+                    TaskIds = f is null ? new List<string>()
+                        : f.Select(x => x?.ToString() ?? "").Where(x => x.Length > 0).ToList(),
+                };
+            }
+            catch
+            {
+                // 半行 / 坏行：跳过。崩溃最多毁掉最后一行。
+            }
+        }
+        return (map, lines);
+    }
+
+    /// <summary>一条记录序列化成一个 JSONL 行。</summary>
+    internal static string LineOf(DouyinDownloadRecord e)
+    {
+        var o = new JsonObject { ["id"] = e.AwemeId };
+        if (e.At is not null) o["t"] = e.At.Value;
+        if (e.Title is not null) o["text"] = e.Title;
+        if (e.Author is not null) o["user"] = e.Author;
+        // Done 是缺省态，不写字段
+        if (!e.IsDone) o["s"] = "pending";
+        if (!string.IsNullOrEmpty(e.Dir)) o["d"] = e.Dir;
+        if (e.TaskIds.Count > 0)
+        {
+            var arr = new JsonArray();
+            foreach (var t in e.TaskIds) arr.Add(t);
+            o["f"] = arr;
+        }
+        return o.ToJsonString(LineOpts);
+    }
+
+    internal static string TombstoneLineOf(string id)
+        => new JsonObject { ["id"] = id, ["_del"] = true }.ToJsonString(LineOpts);
+
+    /// <summary>是否该压实：总行数超过「存活记录数 × CompactFactor」。自测直接调它。</summary>
+    internal static bool NeedsCompact(int lines, int liveCount)
+        => lines > liveCount * CompactFactor;
+
+    // ── JSONL 写 ─────────────────────────────────────────────
+
+    /// <summary>追加这些记录（每条一行）。O(改动条数)，与台账总大小无关。</summary>
+    private bool Append(IReadOnlyCollection<DouyinDownloadRecord> recs)
+    {
+        if (recs.Count == 0) return true;
+        var sb = new StringBuilder(recs.Count * 200);
+        foreach (var e in recs)
+        {
+            sb.Append(LineOf(e));
+            sb.Append('\n');
+        }
+        return AppendRaw(sb.ToString());
+    }
+
+    /// <summary>追加删除标记。</summary>
+    private bool AppendTombstones(IReadOnlyCollection<string> ids)
+    {
+        if (ids.Count == 0) return true;
+        var sb = new StringBuilder(ids.Count * 48);
+        foreach (var id in ids)
+        {
+            if (string.IsNullOrEmpty(id)) continue;
+            sb.Append(TombstoneLineOf(id));
+            sb.Append('\n');
+        }
+        return sb.Length > 0 && AppendRaw(sb.ToString());
+    }
+
+    /// <summary>
+    /// 真正落盘：追加一行/几行并**强制刷到磁盘**（`Flush(true)`）。
+    /// 崩溃最多让最后一行不完整，读取时那行被跳过；前面的行都完整。
+    /// </summary>
+    private bool AppendRaw(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return true;
+        try
+        {
+            var dir = Path.GetDirectoryName(FilePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            var bytes = Encoding.UTF8.GetBytes(text);
+            using var fs = new FileStream(FilePath, FileMode.Append, FileAccess.Write, FileShare.Read);
+            fs.Write(bytes, 0, bytes.Length);
+            fs.Flush(flushToDisk: true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Aria2Engine.Log("[抖音台账] 追加写入失败：" + ex.Message);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 整份重写（压实 / 清空 / 迁移用）。**先写 .tmp → 校验行数 → 才覆盖**，
+    /// 中途失败或断电时原文件原封不动。校验不通过就放弃，宁可文件大也不丢数据。
+    /// </summary>
+    private bool Rewrite()
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(FilePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            var sb = new StringBuilder(_records.Count * 200);
+            foreach (var e in _records.Values)
+            {
+                sb.Append(LineOf(e));
+                sb.Append('\n');
+            }
+
+            var tmp = FilePath + ".tmp";
+            File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+
+            // 校验：非空行数必须与内存记录数完全相等
+            var wrote = 0;
+            using (var fs = new FileStream(tmp, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var r = new StreamReader(fs, Encoding.UTF8))
+            {
+                string? l;
+                while ((l = r.ReadLine()) is not null)
+                    if (l.Length > 0) wrote++;
+            }
+            if (wrote != _records.Count)
+            {
+                Aria2Engine.Log($"[抖音台账] 重写校验失败：内存 {_records.Count} 条 / 写入 {wrote} 行，放弃覆盖");
+                try { File.Delete(tmp); } catch { }
+                return false;
+            }
+
+            File.Move(tmp, FilePath, overwrite: true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Aria2Engine.Log("[抖音台账] 重写失败：" + ex.Message);
+            return false;
+        }
+    }
+
+    /// <summary>压实：把历史行清成「一条记录一行」。先留一份 `.precompact` 备份。</summary>
+    private void Compact()
+    {
+        try
+        {
+            if (File.Exists(FilePath)) File.Copy(FilePath, FilePath + ".precompact", overwrite: true);
+        }
+        catch { }
+
+        var before = _records.Count;
+        if (Rewrite())
+            Aria2Engine.Log($"[抖音台账] 压实完成：存活 {before} 条（旧文件备份为 .precompact）");
+        else
+            Aria2Engine.Log("[抖音台账] 压实失败，保留原文件");
+    }
+
+    /// <summary>
+    /// 把待落盘的改动立刻写下去。追加写本身已是即时落盘，这里只是给退出路径
+    /// 一个统一的收尾入口（保留方法名是为了调用方语义清楚）。
+    /// </summary>
+    public bool Flush() => true;
+
+    // ── 解析旧格式（迁移用） ─────────────────────────────────
+
+    /// <summary>解析旧台账：v3 / v2 / v1 都认；形状不对整份丢弃。</summary>
     private static Dictionary<string, DouyinDownloadRecord> Decode(string raw)
     {
         var outMap = new Dictionary<string, DouyinDownloadRecord>();
@@ -232,7 +501,7 @@ public sealed class DouyinLedger
             EnsureLoaded();
             long? stamp = null;
             long TakeStamp() => stamp ??= NextStamp();
-            var changed = false;
+            var touched = new List<DouyinDownloadRecord>();
 
             foreach (var kv in byAweme)
             {
@@ -243,7 +512,7 @@ public sealed class DouyinLedger
 
                 if (old is null)
                 {
-                    _records[id] = new DouyinDownloadRecord
+                    var rec = new DouyinDownloadRecord
                     {
                         AwemeId = id,
                         At = TakeStamp(),
@@ -253,13 +522,14 @@ public sealed class DouyinLedger
                         TaskIds = taskIds,
                         Dir = dir ?? old?.Dir,
                     };
-                    changed = true;
+                    _records[id] = rec;
+                    touched.Add(rec);
                 }
                 else if (!old.IsDone && !SameTaskIds(old.TaskIds, taskIds))
                 {
                     // 同一作品再次提交（失败后重试）—— 换成新任务 id，不并集：
                     // 旧的失败任务留着会让 Advance 把刚下好的作品又撤销
-                    _records[id] = new DouyinDownloadRecord
+                    var rec = new DouyinDownloadRecord
                     {
                         AwemeId = id,
                         At = old.At,
@@ -269,13 +539,13 @@ public sealed class DouyinLedger
                         TaskIds = taskIds,
                         Dir = dir ?? old?.Dir,
                     };
-                    changed = true;
+                    _records[id] = rec;
+                    touched.Add(rec);
                 }
             }
 
-            if (!changed) return;
-            Trim();
-            Save();
+            if (touched.Count == 0) return;
+            Append(touched);
         }
     }
 
@@ -287,24 +557,27 @@ public sealed class DouyinLedger
             EnsureLoaded();
             long? stamp = null;
             long TakeStamp() => stamp ??= NextStamp();
-            var changed = false;
+            var touched = new List<DouyinDownloadRecord>();
             foreach (var id in awemeIds)
             {
                 if (string.IsNullOrEmpty(id)) continue;
                 _records.TryGetValue(id, out var old);
                 if (old is not null && old.IsDone) continue;
-                _records[id] = new DouyinDownloadRecord
+                var rec = new DouyinDownloadRecord
                 {
                     AwemeId = id,
                     At = old?.At ?? TakeStamp(),
                     Title = old?.Title ?? title,
                     Author = old?.Author ?? author,
+                    // **保留落盘目录**（原来这里漏了，Done 记录丢了 Dir 就没法按
+                    // 「目录里有文件」兜底判定，重启后 gid 查不到时会重复下载）
+                    Dir = old?.Dir,
                 };
-                changed = true;
+                _records[id] = rec;
+                touched.Add(rec);
             }
-            if (!changed) return;
-            Trim();
-            Save();
+            if (touched.Count == 0) return;
+            Append(touched);
         }
     }
 
@@ -337,7 +610,8 @@ public sealed class DouyinLedger
         lock (_gate)
         {
             EnsureLoaded();
-            var changed = false;
+            var touched = new List<DouyinDownloadRecord>();
+            var removed = new List<string>();
             foreach (var id in _records.Keys.ToList())
             {
                 var r = _records[id];
@@ -353,7 +627,7 @@ public sealed class DouyinLedger
                     // 目录里确实有文件，就认定它下完了。没文件则保持原状（不猜、也不撤）。
                     if (HasAnyFile(r.Dir))
                     {
-                        _records[id] = new DouyinDownloadRecord
+                        var rec = new DouyinDownloadRecord
                         {
                             AwemeId = id,
                             At = NextStamp(),
@@ -361,7 +635,8 @@ public sealed class DouyinLedger
                             Dir = r.Dir,
                             Author = r.Author,
                         };
-                        changed = true;
+                        _records[id] = rec;
+                        touched.Add(rec);
                     }
                     continue;
                 }
@@ -380,7 +655,7 @@ public sealed class DouyinLedger
                     //   · 没文件 → 才删记录，允许下次重试。
                     if (HasAnyFile(r.Dir))
                     {
-                        _records[id] = new DouyinDownloadRecord
+                        var rec = new DouyinDownloadRecord
                         {
                             AwemeId = id,
                             At = NextStamp(),
@@ -388,17 +663,19 @@ public sealed class DouyinLedger
                             Dir = r.Dir,
                             Author = r.Author,
                         };
+                        _records[id] = rec;
+                        touched.Add(rec);
                     }
                     else
                     {
                         _records.Remove(id);
+                        removed.Add(id);
                     }
-                    changed = true;
                     continue;
                 }
                 if (known.All(s => s == DouyinTaskState.Complete))
                 {
-                    _records[id] = new DouyinDownloadRecord
+                    var rec = new DouyinDownloadRecord
                     {
                         AwemeId = id,
                         At = NextStamp(),
@@ -406,11 +683,13 @@ public sealed class DouyinLedger
                         Dir = r.Dir,
                         Author = r.Author,
                     };
-                    changed = true;
+                    _records[id] = rec;
+                    touched.Add(rec);
                 }
             }
-            if (!changed) return false;
-            Save();
+            if (touched.Count == 0 && removed.Count == 0) return false;
+            Append(touched);
+            AppendTombstones(removed);
             return true;
         }
     }
@@ -436,7 +715,7 @@ public sealed class DouyinLedger
         lock (_gate)
         {
             EnsureLoaded();
-            if (_records.Remove(awemeId)) Save();
+            if (_records.Remove(awemeId)) AppendTombstones(new[] { awemeId });
         }
     }
 
@@ -447,7 +726,7 @@ public sealed class DouyinLedger
     /// pending 记录；用户随后在下载管理里取消，走的是
     /// <c>DownloadStore.RemoveAsync</c> —— 只从界面列表移除 + 存队列，
     /// **既没回滚抖音台账、也没写下载台账**。结果这批 pending 永久留在
-    /// `douyin_downloaded.json` 里，之后「跳过已下载」把它们当成下过，
+    /// `douyin_downloaded.jsonl` 里，之后「跳过已下载」把它们当成下过，
     /// 真作品反而被挡掉；用户想重试也无从下手（界面上没有这批的记录）。
     ///
     /// 取消 = 明确表达「这条不要了」，所以要把 pending 撤掉让下次能重抓。
@@ -460,16 +739,16 @@ public sealed class DouyinLedger
         lock (_gate)
         {
             EnsureLoaded();
-            var removed = 0;
+            var removed = new List<string>();
             foreach (var id in ids)
             {
                 if (!_records.TryGetValue(id, out var rec)) continue;
                 if (rec.IsDone) continue;   // 已下完的不动
                 _records.Remove(id);
-                removed++;
+                removed.Add(id!);
             }
-            if (removed > 0) Save();
-            return removed;
+            if (removed.Count > 0) AppendTombstones(removed);
+            return removed.Count;
         }
     }
 
@@ -481,66 +760,7 @@ public sealed class DouyinLedger
             EnsureLoaded();
             if (_records.Count == 0) return true;
             _records.Clear();
-            return Save();
-        }
-    }
-
-    /// <summary>超出上限时丢最旧的（没有时间的当作最旧）。</summary>
-    private void Trim()
-    {
-        if (_records.Count <= MaxRecords) return;
-        var sorted = _records.Values.ToList();
-        sorted.Sort((a, b) =>
-        {
-            if (a.At is null && b.At is null) return string.CompareOrdinal(a.AwemeId, b.AwemeId);
-            if (a.At is null) return -1;
-            if (b.At is null) return 1;
-            return a.At.Value.CompareTo(b.At.Value);   // 最旧在前
-        });
-        var drop = sorted.Count - MaxRecords;
-        for (var i = 0; i < drop; i++) _records.Remove(sorted[i].AwemeId);
-    }
-
-    private bool Save()
-    {
-        try
-        {
-            var dir = Path.GetDirectoryName(FilePath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-            var items = new JsonObject();
-            foreach (var e in _records.Values)
-            {
-                var o = new JsonObject();
-                if (e.At is not null) o["t"] = e.At.Value;
-                if (e.Title is not null) o["text"] = e.Title;
-                if (e.Author is not null) o["user"] = e.Author;
-                // Done 是缺省态，不写字段
-                if (!e.IsDone) o["s"] = "pending";
-                if (!string.IsNullOrEmpty(e.Dir)) o["d"] = e.Dir;
-                if (e.TaskIds.Count > 0)
-                {
-                    var arr = new JsonArray();
-                    foreach (var t in e.TaskIds) arr.Add(t);
-                    o["f"] = arr;
-                }
-                items[e.AwemeId] = o;
-            }
-            var payload = new JsonObject
-            {
-                ["version"] = FormatVersion,
-                ["items"] = items,
-            };
-
-            var tmp = FilePath + ".tmp";
-            File.WriteAllText(tmp, payload.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-            File.Move(tmp, FilePath, overwrite: true);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Aria2Engine.Log("[抖音台账] 写入失败：" + ex.Message);
-            return false;
+            return Rewrite();
         }
     }
 

@@ -467,6 +467,109 @@ public static class DouyinModuleSelfTest
         Check("坏数据整份丢弃（负控制）",
             ((Dictionary<string, DouyinDownloadRecord>)decode.Invoke(null, new object[] { "not json" })!).Count == 0);
 
+        // ── ⑧b JSONL 追加写（2026-11-29 无上限 + 增量写改造）────
+        // 这组用例钉的是「换格式不许丢数据」这件事。全部走真实文件读写，
+        // 不测字符串拼接；每条判据都配会变红的负控制。
+        var jlDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+            "pd_dy_jsonl_" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(jlDir);
+        var jlPath = System.IO.Path.Combine(jlDir, DouyinLedger.FileName);
+
+        // ① 追加 → 读回，六字段无损
+        var rA = new DouyinDownloadRecord
+        {
+            AwemeId = "jl_a", At = 1700000000000, Title = "中文标题·含emoji🍊",
+            Author = "@作者A", Dir = @"G:\1\抖音\0\@作者A",
+            TaskIds = new List<string> { "gid1", "gid2" },
+        };
+        var rB = new DouyinDownloadRecord
+        {
+            AwemeId = "jl_b", At = 1700000000001, State = DouyinLedgerState.Pending,
+            Title = "待下", TaskIds = new List<string> { "gid3" },
+        };
+        System.IO.File.AppendAllText(jlPath, DouyinLedger.LineOf(rA) + "\n" + DouyinLedger.LineOf(rB) + "\n");
+        var (m1, jlLines1) = DouyinLedger.ReadJsonLines(jlPath);
+        Check("JSONL 读回 2 条 / 2 行", m1.Count == 2 && jlLines1 == 2, $"{m1.Count} 条 / {jlLines1} 行");
+        Check("JSONL 中文标题无损", m1["jl_a"].Title == "中文标题·含emoji🍊", m1["jl_a"].Title ?? "null");
+        Check("JSONL 作者无损", m1["jl_a"].Author == "@作者A", m1["jl_a"].Author ?? "null");
+        Check("JSONL 落盘目录无损", m1["jl_a"].Dir == @"G:\1\抖音\0\@作者A", m1["jl_a"].Dir ?? "null");
+        Check("JSONL 时间无损", m1["jl_a"].At == 1700000000000, m1["jl_a"].At?.ToString() ?? "null");
+        Check("JSONL 任务 id 无损", m1["jl_a"].TaskIds.Count == 2 && m1["jl_a"].TaskIds[1] == "gid2",
+            string.Join(",", m1["jl_a"].TaskIds));
+        Check("JSONL pending 状态被认出", !m1["jl_b"].IsDone);
+        Check("JSONL done 状态被认出（缺 s 字段即 Done）", m1["jl_a"].IsDone);
+        Check("负控制：中文没被转成 \\u 转义",
+            !System.IO.File.ReadAllText(jlPath).Contains("\\u540"), "文件里不应出现 \\u 转义");
+
+        // ② last-write-wins：同 id 追加新行，读回取最后一行
+        System.IO.File.AppendAllText(jlPath,
+            DouyinLedger.LineOf(new DouyinDownloadRecord
+            {
+                AwemeId = "jl_b", At = 1700000000002, Title = "已下完",
+            }) + "\n");
+        var (m2, jlLines2) = DouyinLedger.ReadJsonLines(jlPath);
+        Check("同 id 追加后仍只算 1 条", m2.Count == 2, m2.Count.ToString());
+        Check("last-write-wins：状态被后一行覆盖", m2["jl_b"].IsDone);
+        Check("last-write-wins：标题被后一行覆盖", m2["jl_b"].Title == "已下完", m2["jl_b"].Title ?? "null");
+        Check("行数仍累加（历史行保留，供压实回收）", jlLines2 == 3, jlLines2.ToString());
+
+        // ③ tombstone：写了 _del 的 id 读回时消失
+        System.IO.File.AppendAllText(jlPath, DouyinLedger.TombstoneLineOf("jl_a") + "\n");
+        var (m3, jlLines3) = DouyinLedger.ReadJsonLines(jlPath);
+        Check("tombstone 生效：jl_a 消失", !m3.ContainsKey("jl_a"));
+        Check("tombstone 不影响其他记录（负控制）", m3.ContainsKey("jl_b"));
+        Check("负控制：tombstone 不是把整个文件清空", m3.Count == 1, m3.Count.ToString());
+
+        // ④ 坏行跳过：末尾插半行，其他记录不受影响
+        System.IO.File.AppendAllText(jlPath, "{\"id\":\"jl_broken\",\"t\":123,\"text\":\"被截断");
+        var (m4, jlLines4) = DouyinLedger.ReadJsonLines(jlPath);
+        Check("坏行被跳过（存活记录数不变）", m4.Count == 1, m4.Count.ToString());
+        Check("坏行不计入有效记录（负控制）", !m4.ContainsKey("jl_broken"));
+        Check("坏行之后前面的行照常读", m4["jl_b"].IsDone);
+
+        // ⑤ 压实判据（×3）：边界两侧都要判对
+        Check("压实判据：行数正好 3 倍不触发", !DouyinLedger.NeedsCompact(30, 10));
+        Check("压实判据：行数超 3 倍触发", DouyinLedger.NeedsCompact(31, 10));
+        Check("压实判据：行数等于存活数不触发（负控制）", !DouyinLedger.NeedsCompact(10, 10));
+        Check("压实判据：空台账不触发（除零负控制）", !DouyinLedger.NeedsCompact(0, 0));
+
+        // ⑥ 压实后：行数 == 存活数，且内容与压实前逐条一致
+        var compactPath = System.IO.Path.Combine(jlDir, "compacted.jsonl");
+        var sbCompact = new System.Text.StringBuilder();
+        foreach (var r in m4.Values) sbCompact.Append(DouyinLedger.LineOf(r)).Append('\n');
+        System.IO.File.WriteAllText(compactPath, sbCompact.ToString());
+        var (m5, jlLines5) = DouyinLedger.ReadJsonLines(compactPath);
+        Check("压实后行数 == 存活记录数", jlLines5 == m5.Count, $"{jlLines5} 行 / {m5.Count} 条");
+        Check("压实后内容逐条一致", m5.Count == m4.Count
+            && m5.All(kv => m4.TryGetValue(kv.Key, out var o)
+                && o.At == kv.Value.At && o.Title == kv.Value.Title
+                && o.Author == kv.Value.Author && o.IsDone == kv.Value.IsDone));
+        Check("压实后不再需要压实（负控制）", !DouyinLedger.NeedsCompact(jlLines5, m5.Count));
+
+        // ⑦ 体积：**同一条记录**，旧格式（缩进 JSON 对象里的一项）vs 新格式（JSONL 一行）
+        //    这才是对等比较。旧写法每条要带 6 行缩进 + 换行，新写法一行搞定。
+        var rVol = new DouyinDownloadRecord
+        {
+            AwemeId = "jl_vol", At = 1700000000000, Title = "中文标题·含emoji🍊",
+            Author = "@作者A", Dir = @"G:\1\抖音\0\@作者A",
+            TaskIds = new List<string> { "gid1" },
+        };
+        var newLine = DouyinLedger.LineOf(rVol);
+        var oldBlock = "    \"jl_vol\": {\r\n" +
+                       "      \"t\": 1700000000000,\r\n" +
+                       "      \"text\": \"中文标题·含emoji🍊\",\r\n" +
+                       "      \"user\": \"@作者A\",\r\n" +
+                       "      \"d\": \"G:\\\\1\\\\抖音\\\\0\\\\@作者A\",\r\n" +
+                       "      \"f\": [\r\n        \"gid1\"\r\n      ]\r\n" +
+                       "    },\r\n";
+        Check("同一条记录：JSONL 行比旧缩进块短（且短 20% 以上）",
+            newLine.Length < oldBlock.Length * 0.8,
+            $"{newLine.Length} vs {oldBlock.Length} 字节字符");
+        Check("负控制：旧缩进块确实更长（判据不是恒真）", oldBlock.Length > newLine.Length,
+            $"{oldBlock.Length} > {newLine.Length}");
+
+        try { System.IO.Directory.Delete(jlDir, recursive: true); } catch { }
+
         // ── ⑨ 组装（跳过已下载 / 时长 / BGM）──────────────────
         var cfgSkip = new DouyinConfig { SkipDownloaded = true };
         var assembled = DouyinStore.Assemble(all, cfgSkip, m => m.PostId == "7300000000000000001");

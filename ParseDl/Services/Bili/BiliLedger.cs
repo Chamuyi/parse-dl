@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -56,19 +57,36 @@ public sealed class BiliDownloadRecord
 /// 主键是 `bvid + cid` 的哈希，**pending 与 done 都算「已处理过」**：
 /// 还在下的也算，否则用户手快再点一次就会重复提交同一个分 P。
 /// 只想看「真的下完了」的调用方用 <see cref="IsDone"/> / <see cref="DoneCount"/>。
+///
+/// ### 存储格式：JSONL 追加写（2026-11-29 与抖音台账一并改造）
+///
+/// 原来是把全部记录塞进一个 JSON 对象、**每次改动整份重写**，并且有
+/// `MaxRecords = 20000` 的裁剪。用户裁定台账不做定期清理、长期累积，
+/// 所以：① 删掉上限；② 改成一行一条 JSON 的追加写（O(1)，与台账大小无关）；
+/// ③ 同一主键状态变化就再追加一行，读取时后出现的覆盖先出现的；
+/// ④ 启动时若「总行数 &gt; 存活记录数 × <see cref="CompactFactor"/>」就压实一次。
+///
+/// B 站条数远少于抖音（按分 P 记，但一个账号的量级远小于抖音日更），
+/// 所以压实阈值取得比抖音宽，减少无谓的整份重写。
 /// </summary>
 public sealed class BiliLedger
 {
     public static BiliLedger Instance { get; } = new();
 
     /// <summary>台账文件名（与抖音那份各自独立，格式互不相干）。</summary>
-    public const string FileName = "bili_downloaded.json";
+    public const string FileName = "bili_downloaded.jsonl";
+
+    /// <summary>迁移前的旧文件名（JSON 对象形态）。只在首次迁移时读一次。</summary>
+    public const string LegacyFileName = "bili_downloaded.json";
 
     /// <summary>落盘格式版本。</summary>
     public const int FormatVersion = 1;
 
-    /// <summary>记录上限：超出丢最旧的。按分 P 记，条数比抖音更多，故取 20000。</summary>
-    public const int MaxRecords = 20000;
+    /// <summary>
+    /// 压实阈值：总行数超过「存活记录数 × 该倍数」时整份重写一遍。
+    /// B 站量小，取 4 比抖音更宽，避免频繁整份重写。
+    /// </summary>
+    public const int CompactFactor = 4;
 
     private readonly Dictionary<string, BiliDownloadRecord> _records = new();
     private bool _loaded;
@@ -76,6 +94,14 @@ public sealed class BiliLedger
     public event Action? Changed;
 
     private string FilePath => Path.Combine(AppPaths.DataDir, FileName);
+    private static string LegacyPath => Path.Combine(AppPaths.DataDir, LegacyFileName);
+
+    /// <summary>写行参数：不缩进（一行一条）、中文不转义。</summary>
+    private static readonly JsonSerializerOptions LineOpts = new()
+    {
+        WriteIndented = false,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
 
     /// <summary>台账条目总数（含还在下载的）。</summary>
     public int Count { get { lock (_records) return _records.Count; } }
@@ -121,16 +147,48 @@ public sealed class BiliLedger
         _loaded = true;
         try
         {
-            if (!File.Exists(FilePath)) return;
-            var json = File.ReadAllText(FilePath);
-            var doc = JsonSerializer.Deserialize<LedgerFile>(json);
-            if (doc?.Records is null) return;
-            lock (_records)
+            if (File.Exists(FilePath))
             {
-                foreach (var r in doc.Records)
+                var (map, lines) = ReadJsonLines(FilePath);
+                lock (_records)
                 {
-                    if (string.IsNullOrEmpty(r.HashId)) continue;
-                    _records[r.HashId] = r;
+                    _records.Clear();
+                    foreach (var kv in map) _records[kv.Key] = kv.Value;
+                    if (NeedsCompact(lines, _records.Count))
+                    {
+                        Aria2Engine.Log($"[BiliLedger] 需要压实：{lines} 行 / 存活 {_records.Count} 条");
+                        RewriteLocked();
+                    }
+                }
+                return;
+            }
+
+            // 首次运行新版本：把旧 JSON 对象迁移成 JSONL
+            if (File.Exists(LegacyPath))
+            {
+                var json = File.ReadAllText(LegacyPath);
+                var doc = JsonSerializer.Deserialize<LedgerFile>(json);
+                lock (_records)
+                {
+                    if (doc?.Records is not null)
+                        foreach (var r in doc.Records)
+                        {
+                            if (string.IsNullOrEmpty(r.HashId)) continue;
+                            _records[r.HashId] = r;
+                        }
+                    if (RewriteLocked())
+                    {
+                        try
+                        {
+                            var bak = LegacyPath + ".bak_migrated_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                            File.Move(LegacyPath, bak, overwrite: false);
+                            Aria2Engine.Log($"[BiliLedger] 已迁移为 JSONL：{_records.Count} 条；旧文件留存为 {Path.GetFileName(bak)}");
+                        }
+                        catch (Exception ex)
+                        {
+                            Aria2Engine.Log("[BiliLedger] 旧文件改名失败（迁移已成功，不影响使用）：" + ex.Message);
+                        }
+                    }
                 }
             }
         }
@@ -152,6 +210,7 @@ public sealed class BiliLedger
     private void Upsert(string bvid, long cid, string? title, string? author, BiliLedgerState state)
     {
         var h = HashOf(bvid, cid);
+        BiliDownloadRecord? toWrite = null;
         lock (_records)
         {
             if (_records.TryGetValue(h, out var exist))
@@ -162,10 +221,11 @@ public sealed class BiliLedger
                 exist.At = DateTimeOffset.Now.ToUnixTimeMilliseconds();
                 if (!string.IsNullOrEmpty(title)) exist.Title = title;
                 if (!string.IsNullOrEmpty(author)) exist.Author = author;
+                toWrite = exist;
             }
             else
             {
-                _records[h] = new BiliDownloadRecord
+                var rec = new BiliDownloadRecord
                 {
                     HashId = h,
                     Bvid = (bvid ?? "").Trim(),
@@ -175,53 +235,135 @@ public sealed class BiliLedger
                     Author = author,
                     State = state,
                 };
-                Trim();
+                _records[h] = rec;
+                toWrite = rec;
             }
         }
-        Save();
+        // 追加一行即可（last-write-wins），不整份重写
+        if (toWrite is not null) AppendLine(toWrite);
         try { Changed?.Invoke(); } catch { }
-    }
-
-    /// <summary>超出上限时丢最旧的。</summary>
-    private void Trim()
-    {
-        if (_records.Count <= MaxRecords) return;
-        var drop = _records.Values.OrderBy(r => r.At).Take(_records.Count - MaxRecords).ToList();
-        foreach (var d in drop) _records.Remove(d.HashId);
     }
 
     /// <summary>清空台账（设置页「清空下载历史」用）。</summary>
     public void Clear()
     {
-        lock (_records) _records.Clear();
-        Save();
+        lock (_records)
+        {
+            _records.Clear();
+            RewriteLocked();
+        }
         try { Changed?.Invoke(); } catch { }
     }
 
+    /// <summary>
+    /// 保留此方法名供既有调用方使用。追加写已是即时落盘，
+    /// 这里等价于「把内存全量重写一遍」（压实语义）。
+    /// </summary>
     public void Save()
+    {
+        lock (_records) RewriteLocked();
+    }
+
+    /// <summary>是否该压实：总行数超过「存活记录数 × CompactFactor」。</summary>
+    internal static bool NeedsCompact(int lines, int liveCount)
+        => lines > liveCount * CompactFactor;
+
+    // ── JSONL 读 ─────────────────────────────────────────────
+
+    /// <summary>
+    /// 扫一遍 JSONL。后出现的行覆盖先出现的（last-write-wins），
+    /// 坏行（崩溃留下的半行）跳过。返回（映射表, 实际行数）。
+    /// </summary>
+    internal static (Dictionary<string, BiliDownloadRecord> Map, int Lines) ReadJsonLines(string path)
+    {
+        var map = new Dictionary<string, BiliDownloadRecord>();
+        var lines = 0;
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var reader = new StreamReader(fs, Encoding.UTF8);
+        string? line;
+        while ((line = reader.ReadLine()) is not null)
+        {
+            if (line.Length == 0) continue;
+            lines++;
+            try
+            {
+                var rec = JsonSerializer.Deserialize<BiliDownloadRecord>(line);
+                if (rec is null || string.IsNullOrEmpty(rec.HashId)) continue;
+                map[rec.HashId] = rec;
+            }
+            catch
+            {
+                // 半行 / 坏行：跳过。崩溃最多毁掉最后一行。
+            }
+        }
+        return (map, lines);
+    }
+
+    // ── JSONL 写 ─────────────────────────────────────────────
+
+    /// <summary>追加一条记录（一行）。O(1)，与台账总大小无关。</summary>
+    private bool AppendLine(BiliDownloadRecord rec)
     {
         try
         {
             Directory.CreateDirectory(AppPaths.DataDir);
-            LedgerFile doc;
-            lock (_records)
+            var text = JsonSerializer.Serialize(rec, LineOpts) + "\n";
+            var bytes = Encoding.UTF8.GetBytes(text);
+            using var fs = new FileStream(FilePath, FileMode.Append, FileAccess.Write, FileShare.Read);
+            fs.Write(bytes, 0, bytes.Length);
+            fs.Flush(flushToDisk: true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Aria2Engine.Log("[BiliLedger] 追加写入失败：" + ex.Message);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 整份重写（压实 / 清空 / 迁移用）。**先写 .tmp → 校验行数 → 才覆盖**，
+    /// 中途失败或断电时原文件原封不动。校验不通过就放弃。
+    /// 调用方必须已持有 <c>lock (_records)</c>。
+    /// </summary>
+    private bool RewriteLocked()
+    {
+        try
+        {
+            Directory.CreateDirectory(AppPaths.DataDir);
+            var sb = new StringBuilder(_records.Count * 220);
+            foreach (var r in _records.Values.OrderBy(r => r.At))
             {
-                doc = new LedgerFile
-                {
-                    Version = FormatVersion,
-                    Records = _records.Values.OrderBy(r => r.At).ToList(),
-                };
+                sb.Append(JsonSerializer.Serialize(r, LineOpts));
+                sb.Append('\n');
             }
-            var json = JsonSerializer.Serialize(doc, new JsonSerializerOptions
+
+            var tmp = FilePath + ".tmp";
+            File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+
+            // 校验：非空行数必须与内存记录数完全相等
+            var wrote = 0;
+            using (var fs = new FileStream(tmp, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var rd = new StreamReader(fs, Encoding.UTF8))
             {
-                WriteIndented = false,
-                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-            });
-            File.WriteAllText(FilePath, json);
+                string? l;
+                while ((l = rd.ReadLine()) is not null)
+                    if (l.Length > 0) wrote++;
+            }
+            if (wrote != _records.Count)
+            {
+                Aria2Engine.Log($"[BiliLedger] 重写校验失败：内存 {_records.Count} 条 / 写入 {wrote} 行，放弃覆盖");
+                try { File.Delete(tmp); } catch { }
+                return false;
+            }
+
+            File.Move(tmp, FilePath, overwrite: true);
+            return true;
         }
         catch (Exception ex)
         {
             Aria2Engine.Log("[BiliLedger] 保存失败：" + ex.Message);
+            return false;
         }
     }
 
