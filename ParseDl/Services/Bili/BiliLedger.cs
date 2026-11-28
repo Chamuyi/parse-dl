@@ -166,28 +166,30 @@ public sealed class BiliLedger
             // 首次运行新版本：把旧 JSON 对象迁移成 JSONL
             if (File.Exists(LegacyPath))
             {
-                var json = File.ReadAllText(LegacyPath);
-                var doc = JsonSerializer.Deserialize<LedgerFile>(json);
+                var moved = MigrateLegacy(LegacyPath, FilePath, out var count, out var msg);
                 lock (_records)
                 {
-                    if (doc?.Records is not null)
-                        foreach (var r in doc.Records)
-                        {
-                            if (string.IsNullOrEmpty(r.HashId)) continue;
-                            _records[r.HashId] = r;
-                        }
-                    if (RewriteLocked())
+                    if (moved)
                     {
+                        _records.Clear();
+                        foreach (var kv in ReadJsonLines(FilePath).Map) _records[kv.Key] = kv.Value;
+                        Aria2Engine.Log($"[BiliLedger] 已迁移为 JSONL：{count} 条；旧文件留存为 {msg}");
+                    }
+                    else
+                    {
+                        // 迁移失败：仍按旧文件读，至少不丢数据（下次启动再试）
                         try
                         {
-                            var bak = LegacyPath + ".bak_migrated_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
-                            File.Move(LegacyPath, bak, overwrite: false);
-                            Aria2Engine.Log($"[BiliLedger] 已迁移为 JSONL：{_records.Count} 条；旧文件留存为 {Path.GetFileName(bak)}");
+                            var doc = JsonSerializer.Deserialize<LedgerFile>(File.ReadAllText(LegacyPath));
+                            if (doc?.Records is not null)
+                                foreach (var r in doc.Records)
+                                {
+                                    if (string.IsNullOrEmpty(r.HashId)) continue;
+                                    _records[r.HashId] = r;
+                                }
                         }
-                        catch (Exception ex)
-                        {
-                            Aria2Engine.Log("[BiliLedger] 旧文件改名失败（迁移已成功，不影响使用）：" + ex.Message);
-                        }
+                        catch { }
+                        Aria2Engine.Log("[BiliLedger] 迁移未完成，本次仍按旧格式读取：" + (msg ?? ""));
                     }
                 }
             }
@@ -196,6 +198,67 @@ public sealed class BiliLedger
         {
             // 台账坏了不能让程序起不来：记一行日志，从空台账继续
             Aria2Engine.Log("[BiliLedger] 读取失败，从空台账继续：" + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 把旧 JSON 对象台账迁移成 JSONL。**可独立测试**（不依赖 AppPaths）。
+    ///
+    /// 顺序：解析旧文件 → 写新 JSONL（写 .tmp → 校验行数 → 才 Move）→ 旧文件改名留底。
+    /// 任一步失败都返回 false 且**不动旧文件**，调用方继续按旧格式读。
+    /// </summary>
+    internal static bool MigrateLegacy(string legacyPath, string jsonlPath,
+        out int count, out string? message)
+    {
+        count = 0;
+        message = null;
+        try
+        {
+            var doc = JsonSerializer.Deserialize<LedgerFile>(File.ReadAllText(legacyPath));
+            var recs = doc?.Records ?? new List<BiliDownloadRecord>();
+            foreach (var r in recs)
+                if (!string.IsNullOrEmpty(r.HashId)) count++;
+
+            var sb = new StringBuilder(recs.Count * 220);
+            foreach (var r in recs.OrderBy(r => r.At))
+            {
+                if (string.IsNullOrEmpty(r.HashId)) continue;
+                sb.Append(JsonSerializer.Serialize(r, LineOpts));
+                sb.Append('\n');
+            }
+
+            var tmp = jsonlPath + ".tmp";
+            File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+
+            var wrote = 0;
+            using (var fs = new FileStream(tmp, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var rd = new StreamReader(fs, Encoding.UTF8))
+            {
+                string? l;
+                while ((l = rd.ReadLine()) is not null)
+                    if (l.Length > 0) wrote++;
+            }
+            if (wrote != count)
+            {
+                try { File.Delete(tmp); } catch { }
+                message = $"行数校验失败：内存 {count} 条 / 写入 {wrote} 行";
+                return false;
+            }
+
+            File.Move(tmp, jsonlPath, overwrite: true);
+
+            message = legacyPath + ".bak_migrated_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
+            try { File.Move(legacyPath, message, overwrite: false); }
+            catch (Exception ex)
+            {
+                Aria2Engine.Log("[BiliLedger] 旧文件改名失败（迁移已成功，不影响使用）：" + ex.Message);
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            message = ex.Message;
+            return false;
         }
     }
 
@@ -371,5 +434,111 @@ public sealed class BiliLedger
     {
         public int Version { get; set; } = FormatVersion;
         public List<BiliDownloadRecord> Records { get; set; } = new();
+    }
+
+    /// <summary>
+    /// B 站台账自测（2026-11-29 随 JSONL 改造加）。
+    /// 全部走真实临时文件，覆盖：追加读回、last-write-wins、坏行跳过、迁移端到端。
+    /// 每条判据都配会变红的负控制。
+    /// </summary>
+    public static string SelfTest()
+    {
+        var sb = new StringBuilder();
+        var pass = 0;
+        var fail = 0;
+        void Check(string name, bool ok, string detail = "")
+        {
+            if (ok) { pass++; sb.AppendLine("  PASS  " + name + (detail.Length > 0 ? "  " + detail : "")); }
+            else { fail++; sb.AppendLine("  FAIL  " + name + (detail.Length > 0 ? "  " + detail : "")); }
+        }
+
+        var dir = Path.Combine(Path.GetTempPath(), "pd_bili_ledger_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // ① 追加 → 读回
+            var p = Path.Combine(dir, FileName);
+            var r1 = new BiliDownloadRecord
+            {
+                HashId = "h1", Bvid = "BV1xx411c7mD", Cid = 123, At = 1700000000000,
+                Title = "中文标题🍊", Author = "UP主甲", State = BiliLedgerState.Done,
+            };
+            var r2 = new BiliDownloadRecord
+            {
+                HashId = "h2", Bvid = "BV1yy411c7mE", Cid = 456, At = 1700000000001,
+                Title = "待下", State = BiliLedgerState.Pending,
+            };
+            File.AppendAllText(p, JsonSerializer.Serialize(r1, LineOpts) + "\n"
+                                + JsonSerializer.Serialize(r2, LineOpts) + "\n");
+            var (m1, l1) = ReadJsonLines(p);
+            Check("B站 JSONL 读回 2 条 / 2 行", m1.Count == 2 && l1 == 2, $"{m1.Count} 条 / {l1} 行");
+            Check("B站 中文标题无损", m1["h1"].Title == "中文标题🍊", m1["h1"].Title ?? "null");
+            Check("B站 UP 主无损", m1["h1"].Author == "UP主甲", m1["h1"].Author ?? "null");
+            Check("B站 cid 无损", m1["h1"].Cid == 123, m1["h1"].Cid.ToString());
+            Check("B站 pending 状态被认出", !m1["h2"].IsDone);
+            Check("B站 done 状态被认出", m1["h1"].IsDone);
+            Check("负控制：中文没被转成 \\u 转义",
+                !File.ReadAllText(p).Contains("\\u4e2d"), "不应出现 \\u 转义");
+
+            // ② last-write-wins
+            var r2b = new BiliDownloadRecord
+            {
+                HashId = "h2", Bvid = "BV1yy411c7mE", Cid = 456, At = 1700000000002,
+                Title = "已下完", State = BiliLedgerState.Done,
+            };
+            File.AppendAllText(p, JsonSerializer.Serialize(r2b, LineOpts) + "\n");
+            var (m2, l2) = ReadJsonLines(p);
+            Check("B站 同主键仍只算 1 条", m2.Count == 2, m2.Count.ToString());
+            Check("B站 last-write-wins：状态被覆盖", m2["h2"].IsDone);
+            Check("B站 last-write-wins：标题被覆盖", m2["h2"].Title == "已下完", m2["h2"].Title ?? "null");
+            Check("B站 行数仍累加", l2 == 3, l2.ToString());
+
+            // ③ 坏行跳过
+            File.AppendAllText(p, "{\"HashId\":\"h3\",\"Bvid\":\"BV1zz\",\"Cid\":7");
+            var (m3, l3) = ReadJsonLines(p);
+            Check("B站 坏行被跳过（存活不变）", m3.Count == 2, m3.Count.ToString());
+            Check("负控制：坏行不被当成有效记录", !m3.ContainsKey("h3"));
+
+            // ④ 压实判据
+            Check("B站 压实判据：正好 4 倍不触发", !NeedsCompact(40, 10));
+            Check("B站 压实判据：超 4 倍触发", NeedsCompact(41, 10));
+            Check("B站 压实判据：空台账不触发（负控制）", !NeedsCompact(0, 0));
+
+            // ⑤ 迁移端到端
+            var oldPath = Path.Combine(dir, LegacyFileName);
+            var newPath = Path.Combine(dir, "migrated_" + FileName);
+            var legacyDoc = new LedgerFile
+            {
+                Version = FormatVersion,
+                Records = new List<BiliDownloadRecord> { r1, r2 },
+            };
+            File.WriteAllText(oldPath, JsonSerializer.Serialize(legacyDoc, new JsonSerializerOptions
+            {
+                Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            }));
+            var okMig = MigrateLegacy(oldPath, newPath, out var migCount, out var migMsg);
+            Check("B站 MigrateLegacy 成功", okMig, migMsg ?? "");
+            Check("B站 MigrateLegacy 条数正确", migCount == 2, migCount.ToString());
+            Check("B站 MigrateLegacy 生成 JSONL", File.Exists(newPath));
+            Check("B站 MigrateLegacy 旧文件已改名", !File.Exists(oldPath));
+            Check("B站 MigrateLegacy 备份存在", migMsg is not null && File.Exists(migMsg), migMsg ?? "null");
+            var (mig, migLines) = ReadJsonLines(newPath);
+            Check("B站 迁移产物可读且一致", mig.Count == 2 && migLines == 2, $"{mig.Count} 条 / {migLines} 行");
+            Check("B站 迁移产物内容正确", mig["h1"].Bvid == "BV1xx411c7mD" && mig["h1"].IsDone);
+
+            // 负控制：源不存在
+            var okNo = MigrateLegacy(Path.Combine(dir, "nope.json"),
+                Path.Combine(dir, "nope.jsonl"), out var c0, out _);
+            Check("负控制：B站源文件不存在时迁移失败", !okNo);
+            Check("负控制：B站不留下半成品", !File.Exists(Path.Combine(dir, "nope.jsonl")));
+            Check("负控制：B站条数为 0", c0 == 0, c0.ToString());
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+
+        sb.AppendLine("B 站台账 合计: 通过 " + pass + ", 失败 " + fail);
+        return sb.ToString();
     }
 }

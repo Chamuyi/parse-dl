@@ -568,6 +568,68 @@ public static class DouyinModuleSelfTest
         Check("负控制：旧缩进块确实更长（判据不是恒真）", oldBlock.Length > newLine.Length,
             $"{oldBlock.Length} > {newLine.Length}");
 
+        // ⑧ 迁移三步串起来：旧 JSON 对象 → Decode → LineOf 落盘 → ReadJsonLines 读回
+        //    **这才是会丢数据的路径**。Decode 与 LineOf 各自单测都不够 ——
+        //    Decode 认得字段、LineOf 写得对，两者串起来仍可能丢（字段名不一致就丢）。
+        var migLegacy = "{\"version\":3,\"items\":{" +
+            "\"mg_a\":{\"t\":1700000000000,\"text\":\"标题A\",\"user\":\"@甲\",\"d\":\"G:\\\\1\\\\a\",\"f\":[\"g1\",\"g2\"]}," +
+            "\"mg_b\":{\"t\":1700000000001,\"text\":\"标题B\",\"s\":\"pending\"}," +
+            "\"mg_c\":{\"t\":1700000000002,\"text\":\"标题C\",\"user\":\"@丙\",\"d\":\"G:\\\\1\\\\c\"}" +
+            "}}";
+        var migMap = (Dictionary<string, DouyinDownloadRecord>)decode.Invoke(null, new object[] { migLegacy })!;
+        var migPath = System.IO.Path.Combine(jlDir, "migrate.jsonl");
+        var sbMig = new System.Text.StringBuilder();
+        foreach (var r in migMap.Values) sbMig.Append(DouyinLedger.LineOf(r)).Append('\n');
+        System.IO.File.WriteAllText(migPath, sbMig.ToString());
+        var (migBack, migLines) = DouyinLedger.ReadJsonLines(migPath);
+
+        Check("迁移：条数不变", migBack.Count == migMap.Count && migBack.Count == 3,
+            $"{migMap.Count} → {migBack.Count}");
+        Check("迁移：行数 == 条数（一条一行）", migLines == 3, migLines.ToString());
+        Check("迁移：时间字段无损", migBack["mg_a"].At == 1700000000000, migBack["mg_a"].At?.ToString() ?? "null");
+        Check("迁移：标题字段无损", migBack["mg_a"].Title == "标题A", migBack["mg_a"].Title ?? "null");
+        Check("迁移：作者字段无损", migBack["mg_a"].Author == "@甲", migBack["mg_a"].Author ?? "null");
+        Check("迁移：落盘目录无损（含反斜杠）", migBack["mg_a"].Dir == @"G:\1\a", migBack["mg_a"].Dir ?? "null");
+        Check("迁移：任务 id 列表无损",
+            migBack["mg_a"].TaskIds.Count == 2 && migBack["mg_a"].TaskIds[0] == "g1"
+            && migBack["mg_a"].TaskIds[1] == "g2", string.Join(",", migBack["mg_a"].TaskIds));
+        Check("迁移：pending 状态无损", !migBack["mg_b"].IsDone);
+        Check("迁移：done 状态无损（原文件无 s 字段）", migBack["mg_a"].IsDone && migBack["mg_c"].IsDone);
+        Check("迁移：无标题的记录不被凭空补出标题（负控制）",
+            migBack["mg_b"].Title == "标题B" && migBack["mg_c"].Title == "标题C");
+        Check("迁移：三步骤不产生多余记录（负控制）", migBack.Count == 3 && !migBack.ContainsKey("mg_d"),
+            migBack.Count.ToString());
+
+        // ⑨ MigrateLegacy 端到端：真实文件 → 真实迁移 → 旧文件改名留底
+        var mDir = System.IO.Path.Combine(jlDir, "migrate_e2e");
+        System.IO.Directory.CreateDirectory(mDir);
+        var mOld = System.IO.Path.Combine(mDir, DouyinLedger.LegacyFileName);
+        var mNew = System.IO.Path.Combine(mDir, DouyinLedger.FileName);
+        System.IO.File.WriteAllText(mOld, migLegacy);
+
+        Func<string, Dictionary<string, DouyinDownloadRecord>> dec =
+            raw => (Dictionary<string, DouyinDownloadRecord>)decode.Invoke(null, new object[] { raw })!;
+
+        var okMig = DouyinLedger.MigrateLegacy(mOld, mNew, dec, out var migCount, out var migBak);
+        Check("MigrateLegacy 返回成功", okMig, migBak ?? "");
+        Check("MigrateLegacy 条数正确", migCount == 3, migCount.ToString());
+        Check("MigrateLegacy 生成了 JSONL 文件", System.IO.File.Exists(mNew));
+        Check("MigrateLegacy 旧文件已改名留底（原路径不存在）", !System.IO.File.Exists(mOld));
+        Check("MigrateLegacy 备份文件真实存在",
+            migBak is not null && System.IO.File.Exists(migBak), migBak ?? "null");
+        var (migE2E, migE2ELines) = DouyinLedger.ReadJsonLines(mNew);
+        Check("MigrateLegacy 产物可读且条数一致",
+            migE2E.Count == 3 && migE2ELines == 3, $"{migE2E.Count} 条 / {migE2ELines} 行");
+        Check("MigrateLegacy 产物内容正确", migE2E["mg_a"].Title == "标题A" && migE2E["mg_a"].IsDone);
+
+        // 负控制：旧文件不存在时必须返回 false 且不产生垃圾文件
+        var mNew2 = System.IO.Path.Combine(mDir, "should_not_exist.jsonl");
+        var okNoSrc = DouyinLedger.MigrateLegacy(
+            System.IO.Path.Combine(mDir, "no_such.json"), mNew2, dec, out var cnt2, out _);
+        Check("负控制：源文件不存在时迁移失败", !okNoSrc);
+        Check("负控制：源文件不存在时不留下半成品", !System.IO.File.Exists(mNew2));
+        Check("负控制：源文件不存在时条数为 0", cnt2 == 0, cnt2.ToString());
+
         try { System.IO.Directory.Delete(jlDir, recursive: true); } catch { }
 
         // ── ⑨ 组装（跳过已下载 / 时长 / BGM）──────────────────

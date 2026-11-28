@@ -194,19 +194,17 @@ public sealed class DouyinLedger
             // 首次运行新版本：把旧 JSON 对象迁移成 JSONL。
             if (File.Exists(LegacyPath))
             {
-                _records = Decode(File.ReadAllText(LegacyPath));
-                if (Rewrite())
+                var moved = MigrateLegacy(LegacyPath, FilePath, Decode, out var count, out var bakName);
+                if (moved)
                 {
-                    try
-                    {
-                        var bak = LegacyPath + ".bak_migrated_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
-                        File.Move(LegacyPath, bak, overwrite: false);
-                        Aria2Engine.Log($"[抖音台账] 已迁移为 JSONL：{_records.Count} 条；旧文件留存为 {Path.GetFileName(bak)}");
-                    }
-                    catch (Exception ex)
-                    {
-                        Aria2Engine.Log("[抖音台账] 旧文件改名失败（迁移已成功，不影响使用）：" + ex.Message);
-                    }
+                    _records = ReadJsonLines(FilePath).Map;
+                    Aria2Engine.Log($"[抖音台账] 已迁移为 JSONL：{count} 条；旧文件留存为 {bakName}");
+                }
+                else if (File.Exists(LegacyPath))
+                {
+                    // 迁移失败：仍按旧文件读，至少不丢数据（下次启动再试迁移）
+                    _records = Decode(File.ReadAllText(LegacyPath));
+                    Aria2Engine.Log("[抖音台账] 迁移未完成，本次仍按旧格式读取：" + (bakName ?? ""));
                 }
             }
         }
@@ -214,6 +212,65 @@ public sealed class DouyinLedger
         {
             Aria2Engine.Log("[抖音台账] 读取失败：" + ex.Message);
             _records = new();
+        }
+    }
+
+    /// <summary>
+    /// 把旧 JSON 对象台账迁移成 JSONL。**可独立测试**（不依赖 AppPaths）。
+    ///
+    /// 顺序：解析旧文件 → 写新 JSONL（写 .tmp → 校验行数 → 才 Move）→ 旧文件改名留底。
+    /// 任一步失败都返回 false 且**不动旧文件**，调用方继续按旧格式读，下次启动重试。
+    /// </summary>
+    internal static bool MigrateLegacy(
+        string legacyPath, string jsonlPath,
+        Func<string, Dictionary<string, DouyinDownloadRecord>> decoder,
+        out int count, out string? backupName)
+    {
+        count = 0;
+        backupName = null;
+        try
+        {
+            var map = decoder(File.ReadAllText(legacyPath));
+            count = map.Count;
+
+            var sb = new StringBuilder(map.Count * 200);
+            foreach (var e in map.Values)
+                sb.Append(LineOf(e)).Append('\n');
+
+            var tmp = jsonlPath + ".tmp";
+            File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+
+            // 校验：行数必须与条数相等，否则不覆盖
+            var wrote = 0;
+            using (var fs = new FileStream(tmp, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var r = new StreamReader(fs, Encoding.UTF8))
+            {
+                string? l;
+                while ((l = r.ReadLine()) is not null)
+                    if (l.Length > 0) wrote++;
+            }
+            if (wrote != count)
+            {
+                try { File.Delete(tmp); } catch { }
+                backupName = $"行数校验失败：内存 {count} 条 / 写入 {wrote} 行";
+                return false;
+            }
+
+            File.Move(tmp, jsonlPath, overwrite: true);
+
+            // 新文件已就位，旧文件改名留底（改名失败不算迁移失败）
+            backupName = legacyPath + ".bak_migrated_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
+            try { File.Move(legacyPath, backupName, overwrite: false); }
+            catch (Exception ex)
+            {
+                Aria2Engine.Log("[抖音台账] 旧文件改名失败（迁移已成功，不影响使用）：" + ex.Message);
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            backupName = ex.Message;
+            return false;
         }
     }
 

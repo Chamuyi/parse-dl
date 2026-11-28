@@ -186,6 +186,11 @@ public partial class App : Application
                     + Environment.NewLine + "===== 抖音模块自测（含实况图）=====" + Environment.NewLine
                     + ParseDl.Services.Douyin.DouyinModuleSelfTest.Run()
                     + ParseDl.Services.Bili.BiliDanmakuAss.SelfTest() + BiliDanmakuService.ProtoSelfTest()
+                    // **B 站台账自测**（2026-11-29 随 JSONL 改造补注册）：
+                    // 钉着「换格式不许丢数据」—— 追加读回 / last-write-wins / 坏行 /
+                    // 迁移端到端，每条都带负控制。
+                    + Environment.NewLine + "===== B 站台账自测 =====" + Environment.NewLine
+                    + ParseDl.Services.Bili.BiliLedger.SelfTest()
                     + ParseDl.Services.Bili.BiliSubtitleService.SelfTest()
                     + Environment.NewLine + "===== 动态照片合成自测 =====" + Environment.NewLine
                     + ParseDl.Services.Douyin.MotionPhoto.SelfTest()
