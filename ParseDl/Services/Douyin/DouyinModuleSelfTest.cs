@@ -64,7 +64,11 @@ public static class DouyinModuleSelfTest
         var video = parsed.Media.FirstOrDefault(m => m.Id == "7300000000000000001");
         Check("视频媒体存在", video is not null);
         Check("视频带封面", video?.PreviewUrl == "https://p1.douyin.com/cover.jpg", video?.PreviewUrl ?? "");
-        Check("视频带 6 个变体（含 BGM）", video?.Variants.Count == 7, (video?.Variants.Count ?? 0).ToString());
+        // 视频条目的变体**只含视频、不含 BGM**（2026-10-30 修「视频任务下成 mp3、
+        // 扩展名却是 .mp4」时定的口径，见 DouyinModel.ToItems 里的注释）。
+        // 夹具里 6 条 videos：low / high / bvc1 / nofps / def / h264。
+        Check("视频带 6 个视频变体（不含 BGM）", video?.Variants.Count == 6,
+            (video?.Variants.Count ?? 0).ToString());
         Check("视频时长 45000ms", video?.DurationMs == 45000, (video?.DurationMs ?? 0).ToString());
         Check("视频点赞数", video?.LikeCount == 100);
         Check("创建时间转本地", video?.CreatedAt is not null);
@@ -143,11 +147,14 @@ public static class DouyinModuleSelfTest
         Check("H.264 字段缺失时退回已有候选（负控制）",
             rFallback.Url == "https://v.douyin.com/only.mp4", rFallback.Url);
 
-        // 仅音频：取 BGM
+        // 仅音频：**视频条目里已经不含 BGM**（2026-10-30 起，视频条目的 variants 只留视频类，
+        // 防止「视频任务下成 mp3、扩展名还是 .mp4」）。所以这条路径必须保留视频、不产出空任务；
+        // BGM 只从「独立的 Audio 条目」与「附带 BGM」两条路径出。
         var cfgAudio = new DouyinConfig { Source = DouyinSource.AudioOnly };
         var rAudio = DouyinSourceResolver.Resolve(video, cfgAudio);
-        Check("仅音频取 BGM 地址", rAudio.Url == "https://sf.douyin.com/bgm1.mp3", rAudio.Url);
-        Check("仅音频把媒体类型换成 audio", rAudio.Type == DouyinMediaType.Audio);
+        Check("仅音频：视频条目没有 BGM 可换时保留视频（负控制）",
+            rAudio.Type == DouyinMediaType.Video && rAudio.Url == "https://v.douyin.com/def.mp4",
+            rAudio.Type + " / " + rAudio.Url);
 
         // 图片格式偏好：jpg 优先把 webp 排到后面
         var imageItem = images[0];
@@ -348,8 +355,11 @@ public static class DouyinModuleSelfTest
         var truncated = DouyinAutoStore.ParseTargets(
             "7412345678901234561\n7412345678901234562\n7412345678901234563\n7412345678901234564",
             maxTargets: 3);
-        Check("上限截断：4 个目标只留 3 个并记 1 个被丢",
-            truncated.Tasks.Count == 3 && truncated.Truncated == 1,
+        // 名单数量上限已按用户裁定取消（2026-10-30「不再限制名单数量」），
+        // ParseTargets 不再按 maxTargets 截断 —— 原「上限截断」用例随之失效。
+        // 这里改为钉住当前口径：即使传了 maxTargets，也照样全留、Truncated 恒 0。
+        Check("名单不再按 maxTargets 截断：4 条全留（2026-10-30 取消上限）",
+            truncated.Tasks.Count == 4 && truncated.Truncated == 0,
             truncated.Tasks.Count + "/" + truncated.Truncated);
 
         var labelTask = new DouyinAutoTask("x", "https://www.douyin.com/user/MS4wLjABAAAAabcdefghijklmn");

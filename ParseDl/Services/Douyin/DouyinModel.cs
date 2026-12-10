@@ -400,6 +400,19 @@ public static class DouyinPayloadParser
             .Where(v => v.Kind is DouyinVariantKind.BitRate or DouyinVariantKind.DefaultAddr)
             .ToList();
 
+        // **变体池要额外带上 H.264 / H.265**（2026-12-11 修）：
+        // 拦截器会把 play_addr_h264 / play_addr_265 产出成 Kind=H264/H265 的变体
+        // （DouyinInterceptor.addrVariant），但这里原来只把 BitRate/DefaultAddr 放进
+        // m.Variants —— 于是用户在设置里选「下载地址（H.264）」时，
+        // DouyinSourceResolver.UrlsOfKind(m, H264) 永远查不到，只能退回第一个候选，
+        // 该选项实际失效（自测「H.264 源取 play_addr_h264」长期红）。
+        // 这里只扩变体池，**不动 videoKinds**：主地址仍从 bit_rate/default 里选，
+        // 默认下载行为一字不变。
+        var variantPool = p.Videos
+            .Where(v => v.Kind is DouyinVariantKind.BitRate or DouyinVariantKind.DefaultAddr
+                or DouyinVariantKind.H264 or DouyinVariantKind.H265)
+            .ToList();
+
         // **只要作品本身有图，就不要再额外生成「主视频」条目**（2026-10-30 修真根因）。
         //
         // 抖音图文作品的 video 字段往往是「BGM 载体」—— play_addr 直接指向
@@ -424,7 +437,9 @@ public static class DouyinPayloadParser
                 // **只保留真正的视频变体**（2026-10-30 实测：BGM 以 ftyp=M4A、handler=soun 的纯音频
                 // 落成了「主视频」文件名 @作者_日期_标题.mp4 —— 用户没勾「附带 BGM」也照下。
                 // 原来写 new List<DouyinVariant>(p.Videos)，把 music 那一路也带进来了。
-                var variants = videoKinds.Select(v => v).ToList();
+                // variantPool = bit_rate/default + h264/h265，仍然全是视频（不含 BGM），
+                // 只是把 H.264/H.265 这几档也留给「下载源」按 kind 去挑。
+                var variants = variantPool;
                 // **视频条目绝不能混入 BGM 音频**（2026-10-30 修「真视频没下下来、
                 // 却下了一个 ID3 头的 mp3 文件、还标成 .mp4」）。
                 //

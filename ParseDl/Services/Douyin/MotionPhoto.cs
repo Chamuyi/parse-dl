@@ -151,7 +151,7 @@ public static class MotionPhoto
         }
     }
 
-    /// <summary>把 XMP 包进 JPEG 的 APP1 段（FFE1 + 长度 + "http://ns.adobe.com/xap/1.0/ " + XMP）。</summary>
+    /// <summary>把 XMP 包进 JPEG 的 APP1 段（FFE1 + 长度 + "http://ns.adobe.com/xap/1.0/\u0000" + XMP）。</summary>
     private static byte[] BuildApp1(byte[] xmp)
     {
         var ns = Encoding.ASCII.GetBytes("http://ns.adobe.com/xap/1.0/");
@@ -256,12 +256,23 @@ public static class MotionPhoto
         // ① 开头是 SOI
         sb.AppendLine("[结构] 开头是 SOI(FFD8)：" +
             (outBytes[0] == 0xFF && outBytes[1] == 0xD8 ? "OK" : "FAIL"));
-        // ①b XMP 必须紧跟 SOI（第 3-4 字节应是 APP1 的 FFE1）
-        sb.AppendLine("[结构] XMP 紧跟 SOI(FFE1)： " +
-            (outBytes[2] == 0xFF && outBytes[3] == 0xE1 ? "OK" : "FAIL"));
-        // ② 末尾是文件尾 EOI(FFD9) —— 视频被夹在 EOI 之前
-        sb.AppendLine("[结构] 末尾是 EOI(FFD9)：" +
-            (outBytes[^2] == 0xFF && outBytes[^1] == 0xD9 ? "OK" : "FAIL"));
+        // ①b XMP 排在**前导 APP 段之后**，不是紧贴 SOI（2026-10-30 依真机样本修正：
+        //     真机段顺序是 SOI, APP1(Exif), APP1(XMP), …）。
+        //     同时钉住「SOI 后第一个段仍是 APP0(JFIF)」—— XMP 若被塞回 SOI 与 APP0 之间会判红。
+        var xmpPos = IndexOfBytes(outBytes, Encoding.ASCII.GetBytes("http://ns.adobe.com/xap/1.0/"));
+        var firstSegIsApp0 = outBytes[2] == 0xFF && outBytes[3] == 0xE0;
+        var xmpBearsApp1 = xmpPos > 6
+            && outBytes[xmpPos - 4] == 0xFF && outBytes[xmpPos - 3] == 0xE1;
+        sb.AppendLine("[结构] XMP 在前导 APP 段之后(FFE1)： " +
+            (firstSegIsApp0 && xmpBearsApp1 ? "OK" : "FAIL") +
+            "  (首个段 APP0=" + firstSegIsApp0 + "，XMP 偏移 " + xmpPos + ")");
+        // ② 主图 EOI 必须在视频之前 —— 视频追加在最末尾（2026-10-30 起），
+        //     所以文件末尾**不是** EOI，而是 MP4 数据。
+        var eoiPos = LastIndexOfBytes(outBytes, new byte[] { 0xFF, 0xD9 });
+        var tailIsVideo = !(outBytes[^2] == 0xFF && outBytes[^1] == 0xD9);
+        sb.AppendLine("[结构] EOI 在视频之前、末尾是视频：" +
+            (eoiPos > 0 && eoiPos < outBytes.Length - 2 && tailIsVideo ? "OK" : "FAIL") +
+            "  (EOI 偏移 " + eoiPos + " / 总长 " + outBytes.Length + ")");
         // ③ 含 XMP 命名空间
         var text = Encoding.UTF8.GetString(outBytes);
         sb.AppendLine("[结构] 含 XMP 命名空间：" +
@@ -287,6 +298,34 @@ public static class MotionPhoto
         sb.AppendLine("[负例] 非 JPEG 被拒：" + (!badOk ? "OK" : "FAIL") + "  " + badMsg);
 
         return sb.ToString();
+    }
+
+    /// <summary>在字节数组里找子序列，返回首个下标；找不到 -1。自测判据专用（不复用实现里的查找函数）。</summary>
+    private static int IndexOfBytes(byte[] hay, byte[] needle)
+    {
+        if (needle.Length == 0) return 0;
+        for (var i = 0; i + needle.Length <= hay.Length; i++)
+        {
+            var hit = true;
+            for (var k = 0; k < needle.Length; k++)
+                if (hay[i + k] != needle[k]) { hit = false; break; }
+            if (hit) return i;
+        }
+        return -1;
+    }
+
+    /// <summary>在字节数组里找子序列，返回最后一个下标；找不到 -1。自测判据专用。</summary>
+    private static int LastIndexOfBytes(byte[] hay, byte[] needle)
+    {
+        if (needle.Length == 0) return hay.Length;
+        for (var i = hay.Length - needle.Length; i >= 0; i--)
+        {
+            var hit = true;
+            for (var k = 0; k < needle.Length; k++)
+                if (hay[i + k] != needle[k]) { hit = false; break; }
+            if (hit) return i;
+        }
+        return -1;
     }
 
     /// <summary>
