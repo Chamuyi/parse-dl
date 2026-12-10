@@ -178,6 +178,13 @@ public partial class App : Application
         var envFlag = Environment.GetEnvironmentVariable("PARSE_DL_SELFTEST");
         if (Array.IndexOf(cmdArgs, "--selftest") >= 0 || envFlag == "1")
         {
+            // **自测必须与用户数据隔离**（2026-12-11）：原来直接用 AppPaths.DataDir
+            // （= 安装目录 userdata），自测里的存盘用例会把生产数据覆盖掉 ——
+            // 实测把 douyin_author_dirs.json 写成 uid_selftest_* 三条，用户真实缓存全丢。
+            // 先记住真实目录（selftest.txt 仍写那里，方便查看），再把数据目录改到临时目录。
+            var realDataDir = ParseDl.Services.AppPaths.DataDir;
+            ParseDl.Services.AppPaths.OverrideDataDirForSelfTest(
+                System.IO.Path.Combine(System.IO.Path.GetTempPath(), "parse-dl-selftest"));
             try
             {
                 var report = ParseDl.Services.FileNameTemplateSelfTest.Run()
@@ -204,7 +211,7 @@ public partial class App : Application
                     + ParseDl.Services.X.XApiSelfTest.Run()
                     + Environment.NewLine + "===== 开发版目录锁自测 =====" + Environment.NewLine
                     + DirLockSelfTest();
-                var outPath = System.IO.Path.Combine(ParseDl.Services.AppPaths.DataDir, "selftest.txt");
+                var outPath = System.IO.Path.Combine(realDataDir, "selftest.txt");
                 System.IO.File.WriteAllText(outPath, report);
             }
             catch (Exception ex)
@@ -212,7 +219,7 @@ public partial class App : Application
                 try
                 {
                     System.IO.File.WriteAllText(
-                        System.IO.Path.Combine(ParseDl.Services.AppPaths.DataDir, "selftest.txt"),
+                        System.IO.Path.Combine(realDataDir, "selftest.txt"),
                         "自测异常: " + ex);
                 }
                 catch { }

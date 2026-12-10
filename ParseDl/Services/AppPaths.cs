@@ -57,6 +57,20 @@ public static class AppPaths
         }
     }
 
+    /// <summary>
+    /// **仅供 --selftest 使用**：把数据目录整体重定向到独立位置（2026-12-11）。
+    ///
+    /// 起因：`--selftest` 是拿 Release 版跑的，DataDir 就是安装目录的 `userdata` ——
+    /// 自测里那些「存盘往返 / 作者名缓存」用例会直接把**生产数据**写掉。实测
+    /// `douyin_author_dirs.json` 被写成 `uid_selftest_*` 三条，用户真实的作者名缓存全丢。
+    /// 自测必须与用户数据隔离，所以专门开这个口子；正常启动路径**不调用**它。
+    /// </summary>
+    public static void OverrideDataDirForSelfTest(string dir)
+    {
+        Directory.CreateDirectory(dir);
+        _cached = dir;
+    }
+
     /// <summary>真的写一个探针文件再删掉，验证目录可写。</summary>
     private static bool TryWritable(string dir)
     {
