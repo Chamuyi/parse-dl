@@ -879,8 +879,8 @@ public sealed partial class DouyinAutoPage : Page
                 return;
             }
 
-            var (total, rejected, skipped) = _auto.ImportFiles(files);
-            if (skipped)
+            var (total, rejected, running, duplicate) = _auto.ImportFiles(files);
+            if (running)
             {
                 AppendLog("正在跑批，不能导入新名单（先停止再导入）");
                 return;
@@ -901,6 +901,10 @@ public sealed partial class DouyinAutoPage : Page
                 ? "已从 " + names + " 导入名单（" + total + " 个目标）"
                 : "已导入 " + files.Count + " 个名单文件（" + names + "），共 " + total + " 个目标，将按此顺序依次执行");
             if (rejected > 0) AppendLog("有 " + rejected + " 行没认出来（已回显在下方）");
+            // **重复项要说出来**（2026-12-11）：跨文件去重是设计行为（同一作者抓两遍纯属浪费），
+            // 但静默跳过会让用户以为少导入了。这里明确报数。
+            if (duplicate > 0)
+                AppendLog("有 " + duplicate + " 条与前面的文件重复，已跳过（同一目标只下一次，归到先列出它的那个文件）");
             if (readErrors.Count > 0) AppendLog("以下文件读取失败：" + string.Join("；", readErrors));
         }
         catch (Exception ex)

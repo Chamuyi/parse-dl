@@ -715,7 +715,7 @@ public static class DouyinModuleSelfTest
             ("名单甲.md", uA1 + "\n" + uA2 + "\n" + uA1 + "\n"),   // 第三个是重复，应被去掉
             ("名单乙.txt", uB1 + "\n"),
         };
-        var (impTotal, impRejected, impSkipped) = store.ImportFiles(files, persist: false);
+        var (impTotal, impRejected, impSkipped, impDup) = store.ImportFiles(files, persist: false);
 
         Check("多文件导入：目标总数 3（同文件内去重生效）", impTotal == 3, impTotal.ToString());
         Check("多文件导入：未被判定为运行中跳过（负控制）", !impSkipped);
@@ -756,7 +756,7 @@ public static class DouyinModuleSelfTest
         store.SetFolderByName(true, persist: false);
 
         // 负控制：文件名为空时不该产生 RootFolder，也不该污染其他任务
-        var (t3, _, _) = store.ImportFiles(new List<(string, string)>
+        var (t3, _, _, _) = store.ImportFiles(new List<(string, string)>
         {
             ("", uA1 + "\n"),
         }, persist: false);

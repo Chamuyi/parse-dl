@@ -395,20 +395,26 @@ public sealed class DouyinAutoStore
     ///     下载时各回各的同名文件夹 —— 后导入的不会混进第一个文件的目录；
     ///   · 跑批本来就是 `CurrentIndex` 递增的线性推进，所以「文件A 全跑完 → 文件B」
     ///     自然成立，不需要额外的调度逻辑；
-    ///   · 同一地址在**同一个文件内**去重（沿用原有规则），跨文件不去重 ——
-    ///     两个名单都列了同一个作者时，两边各下一次，因为目录不同、语义上就是两批。
+    ///   · **去重是跨文件生效的**：同一个 URL 只保留**第一次出现**的那份（也就归到第一个
+    ///     列出它的文件下）。实测确认（2026-12-11 用真实名单跑过）：A 有 ccc333、C 也有
+    ///     ccc333 时，C 的那条会被跳过，最终只在 A 的文件夹里下一次。
+    ///     这样做的理由：同一作者抓两遍纯属浪费（每抓一遍要开页面、滚动、解析），
+    ///     而「跳过几条」的条数会通过 <c>duplicate</c> 返回给界面显示，不是静默丢弃。
     ///
     /// 运行中拒绝导入（换掉列表会让 CurrentIndex 错位）。
-    /// 返回（识别到的目标总数, 被拒行数, 是否有文件因运行中被跳过）。
+    ///
+    /// 返回（识别到的目标总数, 被拒行数, 是否因运行中而跳过, 被去重跳过的条数）。
     /// </summary>
-    public (int Total, int Rejected, bool Skipped) ImportFiles(
+    public (int Total, int Rejected, bool Running, int Duplicate) ImportFiles(
         IReadOnlyList<(string FileName, string Text)> files, bool persist = true)
     {
-        if (Running) return (0, 0, true);
-        if (files is null || files.Count == 0) return (0, 0, false);
+        if (Running) return (0, 0, true, 0);
+        if (files is null || files.Count == 0) return (0, 0, false, 0);
 
         var merged = new DouyinTargetParse();
+        // **跨文件共享**的 seen（不是每个文件一份）：同一个 URL 只保留第一次出现的那条。
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        var duplicate = 0;
         var truncated = 0;
 
         foreach (var (fileName, text) in files)
@@ -424,8 +430,11 @@ public sealed class DouyinAutoStore
 
             foreach (var t in one.Tasks)
             {
-                // 同文件内去重：按 URL（解析器内部已按 URL 去重，这里再兜一层跨文件也不重复）
-                if (!seen.Add(t.Url)) continue;
+                if (!seen.Add(t.Url))
+                {
+                    duplicate++;      // 已经在更早的文件里出现过 → 跳过，但要计数
+                    continue;
+                }
                 t.RootFolder = folder;
                 merged.Tasks.Add(t);
             }
@@ -444,7 +453,7 @@ public sealed class DouyinAutoStore
         CurrentIndex = -1;
         if (persist) Save();
         Notify();
-        return (merged.Tasks.Count, merged.Rejected.Count, false);
+        return (merged.Tasks.Count, merged.Rejected.Count, false, duplicate);
     }
 
     public void SetImportFolderName(string v, bool persist = true)
