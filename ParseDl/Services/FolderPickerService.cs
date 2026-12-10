@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using Microsoft.Windows.Storage.Pickers;
 
@@ -90,6 +91,55 @@ public static class FolderPickerService
 
         var result = await picker.PickSingleFileAsync();
         return result?.Path;
+    }
+
+    /// <summary>
+    /// 弹出**文件**选择器（可多选），返回选中的绝对路径列表（按用户选择顺序）；取消返回空列表。
+    ///
+    /// ### 2026-12-10 加（用户要求「抖音自动下载支持同时导入多个文件，顺序执行」）
+    ///
+    /// 与 <see cref="PickFileAsync"/> 同一套新版 API，只是改调 `PickMultipleFilesAsync()`。
+    /// **不改动 PickFileAsync**：`AutoTaskPage` 那边还在用它，单选语义不该被改变。
+    ///
+    /// 返回顺序 = 用户在对话框里的选择顺序（资源管理器多选时按点击先后），
+    /// 这个顺序就是后续「顺序执行」的批次顺序。
+    /// </summary>
+    /// <param name="extensions">扩展名列表，如 `.md` / `.txt`；为空则不过滤。</param>
+    public static async Task<List<string>> PickFilesAsync(params string[] extensions)
+    {
+        var result = new List<string>();
+        var win = App.MainWindow
+                  ?? throw new InvalidOperationException("主窗口尚未创建，无法弹出文件选择器");
+
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(win);
+        var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
+
+        var picker = new FileOpenPicker(windowId)
+        {
+            CommitButtonText = "选择",
+            SuggestedStartLocation = PickerLocationId.DocumentsLibrary,
+        };
+
+        if (extensions is { Length: > 0 })
+        {
+            foreach (var e in extensions)
+            {
+                var ext = e.StartsWith((char)46) ? e : "." + e;
+                picker.FileTypeFilter.Add(ext);
+            }
+        }
+        else
+        {
+            picker.FileTypeFilter.Add("*");
+        }
+
+        var picked = await picker.PickMultipleFilesAsync();
+        if (picked is null) return result;
+        foreach (var f in picked)
+        {
+            if (!string.IsNullOrEmpty(f?.Path)) result.Add(f.Path);
+        }
+        return result;
     }
 
     /// <summary>

@@ -703,6 +703,72 @@ public static class DouyinModuleSelfTest
         var t2 = new DouyinAutoTask(urlUser, urlUser);
         Check("无作者名时退回 URL 标签", t2.Label.Contains("MS4wLjABAAAA"), t2.Label);
 
+        // ── ⑩ 多文件导入（2026-12-10 用户要求「同时导入多个文件，顺序执行」）──
+        // 判据钉三件事：① 每个任务记住自己来自哪个文件；② 文件间顺序保持；③ 同文件内去重。
+        // 每条都配负控制，避免「全绿但其实没生效」。
+        var store = DouyinAutoStore.Instance;
+        var uA1 = "https://www.douyin.com/user/MS4wLjABAAAAaa1";
+        var uA2 = "https://www.douyin.com/user/MS4wLjABAAAAaa2";
+        var uB1 = "https://www.douyin.com/user/MS4wLjABAAAAbb1";
+        var files = new List<(string, string)>
+        {
+            ("名单甲.md", uA1 + "\n" + uA2 + "\n" + uA1 + "\n"),   // 第三个是重复，应被去掉
+            ("名单乙.txt", uB1 + "\n"),
+        };
+        var (impTotal, impRejected, impSkipped) = store.ImportFiles(files, persist: false);
+
+        Check("多文件导入：目标总数 3（同文件内去重生效）", impTotal == 3, impTotal.ToString());
+        Check("多文件导入：未被判定为运行中跳过（负控制）", !impSkipped);
+        Check("多文件导入：文件顺序与任务顺序一致",
+            store.Tasks.Count == 3
+            && store.Tasks[0].RootFolder == "名单甲"
+            && store.Tasks[1].RootFolder == "名单甲"
+            && store.Tasks[2].RootFolder == "名单乙",
+            string.Join(",", store.Tasks.Select(t => t.RootFolder)));
+        Check("多文件导入：文件1 的目标排在前（甲、甲、乙）",
+            store.Tasks[0].Url.Contains("aa1") && store.Tasks[1].Url.Contains("aa2")
+            && store.Tasks[2].Url.Contains("bb1"));
+        Check("多文件导入：文件列表按顺序记录",
+            store.ImportedFileNames.Count == 2
+            && store.ImportedFileNames[0] == "名单甲"
+            && store.ImportedFileNames[1] == "名单乙",
+            string.Join(",", store.ImportedFileNames));
+        Check("多文件导入：HasImported 为真（多文件时 ImportFolderName 为空也要真）",
+            store.HasImported && store.ImportFolderName.Length == 0,
+            $"HasImported={store.HasImported} ImportFolderName='{store.ImportFolderName}'");
+
+        // RootFolderFor：任务自己的优先，全局兜底，开关关掉一律空
+        Check("RootFolderFor：取任务自己的文件夹名",
+            store.RootFolderFor(store.Tasks[0]) == "名单甲",
+            store.RootFolderFor(store.Tasks[0]));
+        Check("RootFolderFor：乙文件的任务取乙名（不会串到甲）",
+            store.RootFolderFor(store.Tasks[2]) == "名单乙",
+            store.RootFolderFor(store.Tasks[2]));
+        var noRoot = new DouyinAutoTask(uA1, uA1);
+        Check("RootFolderFor：任务没名字时退回全局（单文件老行为）",
+            store.RootFolderFor(noRoot) == store.ImportFolderName,
+            "'" + store.RootFolderFor(noRoot) + "' vs '" + store.ImportFolderName + "'");
+
+        store.SetFolderByName(false, persist: false);
+        Check("RootFolderFor：开关关掉一律返回空（不建这层）",
+            store.RootFolderFor(store.Tasks[0]) == "",
+            "'" + store.RootFolderFor(store.Tasks[0]) + "'");
+        store.SetFolderByName(true, persist: false);
+
+        // 负控制：文件名为空时不该产生 RootFolder，也不该污染其他任务
+        var (t3, _, _) = store.ImportFiles(new List<(string, string)>
+        {
+            ("", uA1 + "\n"),
+        }, persist: false);
+        Check("多文件导入：空文件名不为任务造出文件夹", t3 == 1 && store.Tasks[0].RootFolder == "",
+            "total=" + t3 + " root='" + store.Tasks[0].RootFolder + "'");
+
+        // 手贴名单要清掉导入痕迹
+        store.SetRawText(uB1, persist: false);
+        Check("手贴名单后清空导入文件列表", store.ImportedFileNames.Count == 0,
+            store.ImportedFileNames.Count.ToString());
+        Check("手贴名单后 HasImported 为假", !store.HasImported);
+
         sb.AppendLine("抖音模块 合计: 通过 " + pass + ", 失败 " + fail);
         return sb.ToString();
     }

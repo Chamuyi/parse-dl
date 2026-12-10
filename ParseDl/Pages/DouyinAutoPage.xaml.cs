@@ -371,8 +371,8 @@ public sealed partial class DouyinAutoPage : Page
             // **已导入名单时输入框不再显示整张表格**（2026-10-31 用户要求）：
             // 内容在 _auto._parsed 里照常参与跑批，只是不再堆在框里看得眼花。
             // 一旦用户手动改框内容，TextChanged 会正常走 SetRawText。
-            Text = _auto.ImportFolderName.Length > 0 ? "" : _auto.RawText,
-            PlaceholderText = _auto.ImportFolderName.Length > 0
+            Text = _auto.HasImported ? "" : _auto.RawText,
+            PlaceholderText = _auto.HasImported
                 ? "已导入名单（见下方）。如需手动帖链接，直接写在这里即可。"
                 : "一行一个目标：\n" +
                   "https://www.douyin.com/user/MS4wLjABAAAA...（作者主页）\n" +
@@ -414,7 +414,7 @@ public sealed partial class DouyinAutoPage : Page
         // **导入后不再把名单内容写进上面的大输入框**（2026-10-31 用户要求）：
         // 整张 Markdown 表格堆在框里又乱又难看。现在导入只在**导入按钮下方贴一小栏**显示文件名与条数，
         // 大输入框留给「手贴链接」用途（不再被导入内容占满）。
-        if (_auto.ImportFolderName.Length > 0)
+        if (_auto.HasImported)
         {
             var importedBar = new Border
             {
@@ -423,7 +423,7 @@ public sealed partial class DouyinAutoPage : Page
                 Padding = new Thickness(10, 7, 10, 7),
                 Child = new TextBlock
                 {
-                    Text = "已导入：" + _auto.ImportFolderName + "（" + _auto.Total + " 个目标）",
+                    Text = BuildImportedSummary(),
                     FontSize = 12,
                     Opacity = 0.85,
                     TextWrapping = TextWrapping.Wrap,
@@ -585,8 +585,8 @@ public sealed partial class DouyinAutoPage : Page
         });
         byNameText.Children.Add(new TextBlock
         {
-            Text = _auto.ImportFolderName.Length > 0
-                ? "会在保存目录下再建一层「" + _auto.ImportFolderName + "」（与最近导入的名单文件同名）"
+            Text = _auto.HasImported
+                ? BuildRootFolderHint()
                 : "手贴链接不建这层。只有点「导入名单」时才按名单文件名建一层文件夹",
             FontSize = 11,
             Opacity = 0.6,
@@ -597,7 +597,9 @@ public sealed partial class DouyinAutoPage : Page
         {
             IsOn = _auto.FolderByName,
             MinWidth = 0,
-            IsEnabled = !_auto.Running && _auto.ImportFolderName.Length > 0,
+            // **判断依据改成 HasImported**（2026-12-10）：多文件导入时 ImportFolderName 为空，
+            // 但每个任务都带了自己的 RootFolder，这层开关必须照样可用。
+            IsEnabled = !_auto.Running && _auto.HasImported,
         };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(byNameToggle, "按文件名建文件夹");
         byNameToggle.Toggled += (_, _) =>
@@ -674,12 +676,49 @@ public sealed partial class DouyinAutoPage : Page
     }
 
     /// <summary>
+    /// 「已导入」那栏的文字。
+    /// 单文件：「已导入：名单A（12 个目标）」；
+    /// 多文件：「已导入 3 个名单（名单A、名单B、名单C），共 40 个目标，按此顺序依次执行」。
+    /// </summary>
+    private string BuildImportedSummary()
+    {
+        var names = _auto.ImportedFileNames;
+        if (names.Count <= 1)
+        {
+            var one = names.Count == 1 ? names[0] : _auto.ImportFolderName;
+            return "已导入：" + one + "（" + _auto.Total + " 个目标）";
+        }
+        var shown = string.Join("、", names.Take(5)) + (names.Count > 5 ? " 等" : "");
+        return "已导入 " + names.Count + " 个名单（" + shown + "），共 "
+               + _auto.Total + " 个目标，按此顺序依次执行";
+    }
+
+    /// <summary>
     /// 「下载选项」卡里那些**会影响启用状态**的量拼成的键。
     /// 导入名单后 ImportFolderName 从空变成「示例标签」，键就变了 → 需要重建选项卡。
     /// </summary>
     private string OptionKey() =>
-        (_auto.ImportFolderName ?? "") + "|" + _auto.Running + "|"
+        (_auto.ImportFolderName ?? "") + "|" + _auto.HasImported + "|" + _auto.Total + "|" + _auto.Running + "|"
         + DouyinSettings.Current.AutoCreateFolder + "|" + DouyinSettings.Current.IncludeLivePhoto;
+
+    /// <summary>
+    /// 「按文件名建文件夹」下面那行说明。
+    /// 单文件：「会再建一层「名单名」」；多文件：列出各文件各自的文件夹名。
+    /// </summary>
+    private string BuildRootFolderHint()
+    {
+        var names = _auto.ImportedFileNames;
+        if (names.Count <= 1)
+        {
+            var one = names.Count == 1
+                ? names[0]
+                : (_auto.ImportFolderName.Length > 0 ? _auto.ImportFolderName : "（未命名）");
+            return "会在保存目录下再建一层「" + one + "」（与导入的名单文件同名）";
+        }
+        return "导入了 " + names.Count + " 个名单，每个各自建自己的同名文件夹："
+               + string.Join("、", names.Take(4))
+               + (names.Count > 4 ? " 等" : "");
+    }
 
     /// <summary>
     /// 必要时重建「下载选项」卡（导入名单后那一层开关才会从禁用变可用）。
@@ -815,26 +854,54 @@ public sealed partial class DouyinAutoPage : Page
             // 2026-10-31：改用新版选择器（旧的 FileOpenPicker + InitializeWithWindow
             // 在非打包应用里必抛 COMException，被 catch 吞掉 = 点了没反应）。
             // 用户 2026-10-27：名单是「视频插眼导出器」导出的 Markdown（.md）。
-            var path = await FolderPickerService.PickFileAsync(".md", ".markdown", ".txt");
-            if (path is null) return;
-            var text = await System.IO.File.ReadAllTextAsync(path);
-            var fileName = System.IO.Path.GetFileName(path);
-            _auto.SetRawText(text);
-            // **记下导入的文件名**，用作下载的顶层文件夹（用户 2026-10-29 要求）：
-            // downloads\<名单文件名>\<文件夹模板>\<文件名模板>
-            _auto.SetImportFolderName(fileName);
-            // **导入后清空大输入框**（2026-10-31 用户要求）：
-            // 整张 Markdown 表格堆进去又乱又难看，且下次手贴链接还要先删一大段。
+            // **2026-12-10 改多选**（用户要求「支持同时导入多个文件，顺序执行」）：
+            // 一次可以选多个 .md/.txt，按选择顺序首尾相接排进同一个任务列表。
+            var paths = await FolderPickerService.PickFilesAsync(".md", ".markdown", ".txt");
+            if (paths is null || paths.Count == 0) return;
+
+            var files = new List<(string FileName, string Text)>();
+            var readErrors = new List<string>();
+            foreach (var path in paths)
+            {
+                try
+                {
+                    var text = await System.IO.File.ReadAllTextAsync(path);
+                    files.Add((System.IO.Path.GetFileName(path), text));
+                }
+                catch (Exception ex)
+                {
+                    readErrors.Add(System.IO.Path.GetFileName(path) + "（" + ex.Message + "）");
+                }
+            }
+            if (files.Count == 0)
+            {
+                AppendLog("导入失败：选中的文件都读不出来 —— " + string.Join("；", readErrors));
+                return;
+            }
+
+            var (total, rejected, skipped) = _auto.ImportFiles(files);
+            if (skipped)
+            {
+                AppendLog("正在跑批，不能导入新名单（先停止再导入）");
+                return;
+            }
+
+            // 导入后清空大输入框：整张 Markdown 表格堆进去又乱又难看（2026-10-31 用户要求）。
             // 目标已经进 _auto._parsed，清空输入框不影响跑批（它只是展示用）。
-            BuildTargetCard();   // 重建目标卡：输入框留空，导入信息显示在按钮下方小栏
+            BuildTargetCard();
             // **导入后立刻重建选项卡**（2026-10-31 用户报「开关还是黑的」）：
             // 「按文件名建文件夹」的 IsEnabled 取决于 ImportFolderName 是否非空，
             // 而选项卡以前只在进页面时建过一次 —— 导入后开关停在导入前的禁用态。
-            // 这里直接重建一次，不等 Changed 那条 400ms 节流路径。
+            // 多文件导入时 ImportFolderName 为空，但任务级 RootFolder 已就位，开关仍应可用，
+            // 所以这里用 Total 判断而不是 ImportFolderName。
             BuildOptionCard();
-            AppendLog("已从 " + fileName + " 导入名单（" + _auto.Total + " 个目标）"
-                      + (_auto.ImportFolderName.Length > 0
-                          ? "，将存入同名文件夹「" + _auto.ImportFolderName + "」" : ""));
+
+            var names = string.Join("、", files.Select(f => f.FileName));
+            AppendLog(files.Count == 1
+                ? "已从 " + names + " 导入名单（" + total + " 个目标）"
+                : "已导入 " + files.Count + " 个名单文件（" + names + "），共 " + total + " 个目标，将按此顺序依次执行");
+            if (rejected > 0) AppendLog("有 " + rejected + " 行没认出来（已回显在下方）");
+            if (readErrors.Count > 0) AppendLog("以下文件读取失败：" + string.Join("；", readErrors));
         }
         catch (Exception ex)
         {
@@ -1268,9 +1335,11 @@ public sealed partial class DouyinAutoPage : Page
         if (!_auto.AutoDownload || batch.Items.Count == 0) return;
 
         // auto: true —— 用自动下载专属模板与建文件夹开关（与设置页那套分开）。
-        // 顶层文件夹 = 导入的名单文件名（空则不建这层）
-        // 开关关掉时 EffectiveRootFolder 返回空 → 不建这层
-        var rootFolder = _auto.EffectiveRootFolder;
+        // **顶层文件夹按「这个目标来自哪个名单文件」取**（2026-12-10 多文件导入）：
+        //   · 多文件导入 → 各自落到 downloads\<自己的文件名>\…
+        //   · 单文件 / 手贴名额 → 退回全局 ImportFolderName（老行为不变）
+        //   · 开关关掉 → RootFolderFor 返回空，不建这层
+        var rootFolder = _auto.RootFolderFor(task);
         var result = await DouyinEnqueuer.EnqueueAsync(batch.Items, cfg, auto: true, rootFolder: rootFolder);
         task.Queued = result.Queued;
         _auto.Refresh();
@@ -1380,10 +1449,21 @@ public sealed partial class DouyinAutoPage : Page
     {
         // 顶层「按文件名建文件夹」那层单独提示，不混进模板示例里
         var expanded = DouyinTemplate.Expand(tpl, PreviewItem()).Trim();
-        var root = DouyinAutoStore.Instance.EffectiveRootFolder;
-        if (root.Length > 0)
-            return root + "\\" + (expanded.Length > 0 ? expanded : "（空）");
-        return expanded;
+        var tail = expanded.Length > 0 ? expanded : "（空）";
+
+        // **多文件导入时，每个名单各建自己的层**（2026-12-10）。
+        // 预览要把这件事说出来，否则用户以为还只有一层。
+        var store = DouyinAutoStore.Instance;
+        if (!store.FolderByName) return expanded;
+
+        var names = store.ImportedFileNames;
+        if (names.Count <= 1)
+        {
+            var root = store.EffectiveRootFolder;
+            return root.Length > 0 ? root + "\\" + tail : expanded;
+        }
+        var shown = string.Join("\\" + tail + "  |  ", names.Take(3));
+        return shown + "\\" + tail + (names.Count > 3 ? "  …（共 " + names.Count + " 个）" : "");
     }
 
     /// <summary>文件名模板的实时示例（同样只展开变量 + 清洗，不拼路径）。</summary>

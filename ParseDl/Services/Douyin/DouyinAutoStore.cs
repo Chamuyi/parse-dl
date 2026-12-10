@@ -66,6 +66,19 @@ public sealed class DouyinAutoTask
     public string Author { get; set; } = "";
 
     /// <summary>
+    /// **这个目标属于哪个名单文件**（已净化成单级目录名的文件名，不含扩展名）。
+    ///
+    /// 多文件导入时（2026-12-10 用户要求「同时导入多个文件，顺序执行」），
+    /// 每个文件的目标各自落到自己那个同名文件夹里：
+    ///   downloads\&lt;名单A&gt;\…、downloads\&lt;名单B&gt;\…
+    /// 所以归属必须记在**任务级**，不能再用全局的 ImportFolderName
+    /// （那会让后导入的文件混进第一个文件的目录）。
+    ///
+    /// 空串 = 手贴名单/单个文件走老路径，由 <see cref="DouyinAutoStore.RootFolderFor"/> 兜底。
+    /// </summary>
+    public string RootFolder { get; set; } = "";
+
+    /// <summary>
     /// 作者的**数字 UID**（名单里的「作者UID」列，形如 `71287470390`）。
     /// 手动粘链接时是空串 —— 那时只能靠 <see cref="SecUid"/> 校验。
     /// </summary>
@@ -168,6 +181,19 @@ public sealed class DouyinAutoStore
     /// 空 = 不建这层（手贴名单、或用户关掉了这个开关）。
     /// </summary>
     public string ImportFolderName { get; private set; } = "";
+
+    /// <summary>
+    /// **本次导入的名单文件名列表（按导入顺序）** —— 2026-12-10 多文件导入配套。
+    ///
+    /// 单文件时只有一个元素，且与 <see cref="ImportFolderName"/> 一致；
+    /// 多文件时每个任务各带自己的 <see cref="DouyinAutoTask.RootFolder"/>，
+    /// 全局的 ImportFolderName 会被清空（避免误导），所以界面判断「有没有导入过」
+    /// 与「导入了哪些文件」都要改看这个列表。
+    /// </summary>
+    public List<string> ImportedFileNames { get; private set; } = new();
+
+    /// <summary>有没有通过「导入名单」进来（多文件时为 true，即使 ImportFolderName 是空的）。</summary>
+    public bool HasImported => ImportedFileNames.Count > 0;
     private DouyinTargetParse _parsed = new();
 
     public event Action? Changed;
@@ -219,7 +245,25 @@ public sealed class DouyinAutoStore
             if (node["autoDownload"] is JsonNode ad && bool.TryParse(ad.ToString(), out var b)) AutoDownload = b;
             if (node["importFolderName"] is JsonNode fn) ImportFolderName = SanitizeFolderName(fn.ToString());
             if (node["folderByName"] is JsonNode fb && bool.TryParse(fb.ToString(), out var fb2)) FolderByName = fb2;
+            if (node["importedFileNames"] is JsonArray ifn)
+            {
+                ImportedFileNames = ifn
+                    .Select(x => SanitizeFolderName(x?.ToString() ?? ""))
+                    .Where(n => n.Length > 0)
+                    .ToList();
+            }
             if (text.Length > 0) SetRawText(text, persist: false);
+
+            // **回填多文件导入的归属**（2026-12-10）：rawText 重新解析后，按 Input 把
+            // RootFolder 还回去。解析器对同一份文本产出的 Input 是稳定的，所以能对上。
+            if (node["rootFolders"] is JsonObject roots)
+            {
+                foreach (var t in _parsed.Tasks)
+                {
+                    var own = roots[t.Input]?.ToString();
+                    if (!string.IsNullOrEmpty(own)) t.RootFolder = SanitizeFolderName(own);
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -240,6 +284,25 @@ public sealed class DouyinAutoStore
                 ["importFolderName"] = ImportFolderName,
                 ["folderByName"] = FolderByName,
             };
+
+            // **多文件导入时，每个目标的归属也要落盘**（2026-12-10）。
+            // 只存 rawText 是不够的：重启后重新解析时拿不到「哪一行来自哪个文件」，
+            // 所有目标会退回全局 ImportFolderName，全塞进同一个文件夹。
+            // 这里额外存一份 [{id, rootFolder}] 映射，Load 时按 id 回填。
+            var roots = new JsonObject();
+            foreach (var t in _parsed.Tasks)
+            {
+                if (t.RootFolder.Length == 0) continue;
+                roots[t.Input] = t.RootFolder;
+            }
+            if (roots.Count > 0) node["rootFolders"] = roots;
+            if (ImportedFileNames.Count > 0)
+            {
+                var arr = new JsonArray();
+                foreach (var n in ImportedFileNames) arr.Add(n);
+                node["importedFileNames"] = arr;
+            }
+
             var tmp = FilePath + ".tmp";
             File.WriteAllText(tmp, node.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             File.Move(tmp, FilePath, overwrite: true);
@@ -261,6 +324,8 @@ public sealed class DouyinAutoStore
         // 实测：只粘一个链接，却沿用了上次导入的名单名，文件落进 downloads\收藏\ 里。
         // 「导入名单」那条路径会在 SetRawText 之后紧接着 SetImportFolderName(file.Name)，不受影响。
         if (persist && v.Trim().Length > 0) ImportFolderName = "";
+        // 手贴名单 = 没有导入来源，文件列表也要清（否则界面会一直显示「已导入：…」）
+        if (persist && v.Trim().Length > 0) ImportedFileNames = new();
         // **先认表格**（用户 2026-10-27：要能直接粘「插眼导出器」导出的 Markdown 名单）。
         // 名单里每行是 | 1 | 作者 | UID | ... | 主页链接 | ... |，整行不是链接，
         // 旧的「一行一个链接」解析会全部判非法。表格能认出来就走表格解析，
@@ -288,6 +353,7 @@ public sealed class DouyinAutoStore
             _rawText = "";
             _parsed = new DouyinTargetParse();
             ImportFolderName = "";
+            ImportedFileNames = new();
             CurrentIndex = -1;
             Save();
         }
@@ -305,6 +371,81 @@ public sealed class DouyinAutoStore
 
     /// <summary>实际要用的顶层文件夹名（开关关掉时返回空 = 不建这层）。</summary>
     public string EffectiveRootFolder => FolderByName ? ImportFolderName : "";
+
+    /// <summary>
+    /// **某个任务该用的顶层文件夹名**（2026-12-10 多文件导入）。
+    ///
+    /// 优先用任务自己的 <see cref="DouyinAutoTask.RootFolder"/>（多文件导入时按各自文件名），
+    /// 为空则退回全局 <see cref="ImportFolderName"/>（单文件/手贴名单的老行为）。
+    /// 开关关掉时一律返回空 = 不建这层。
+    /// </summary>
+    public string RootFolderFor(DouyinAutoTask? task)
+    {
+        if (!FolderByName) return "";
+        var own = task?.RootFolder ?? "";
+        return own.Length > 0 ? own : ImportFolderName;
+    }
+
+    /// <summary>
+    /// **同时导入多个名单文件**（2026-12-10 用户要求：「支持同时导入多个文件，顺序执行」）。
+    ///
+    /// 语义：
+    ///   · 按传入顺序（即用户在选择器里的选择顺序）依次解析，任务**首尾相接**排进同一个列表；
+    ///   · 每个任务记下自己来自哪个文件（<see cref="DouyinAutoTask.RootFolder"/>），
+    ///     下载时各回各的同名文件夹 —— 后导入的不会混进第一个文件的目录；
+    ///   · 跑批本来就是 `CurrentIndex` 递增的线性推进，所以「文件A 全跑完 → 文件B」
+    ///     自然成立，不需要额外的调度逻辑；
+    ///   · 同一地址在**同一个文件内**去重（沿用原有规则），跨文件不去重 ——
+    ///     两个名单都列了同一个作者时，两边各下一次，因为目录不同、语义上就是两批。
+    ///
+    /// 运行中拒绝导入（换掉列表会让 CurrentIndex 错位）。
+    /// 返回（识别到的目标总数, 被拒行数, 是否有文件因运行中被跳过）。
+    /// </summary>
+    public (int Total, int Rejected, bool Skipped) ImportFiles(
+        IReadOnlyList<(string FileName, string Text)> files, bool persist = true)
+    {
+        if (Running) return (0, 0, true);
+        if (files is null || files.Count == 0) return (0, 0, false);
+
+        var merged = new DouyinTargetParse();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var truncated = 0;
+
+        foreach (var (fileName, text) in files)
+        {
+            var folder = SanitizeFolderName(fileName ?? "");
+            // 逐文件解析（表格名单 / 一行一链接 两种都认，与单文件路径完全一致）
+            var one = DouyinRoster.LooksLikeRoster(text ?? "")
+                ? DouyinRoster.Parse(text ?? "", MaxTargets)
+                : ParseTargets(text ?? "", MaxTargets);
+
+            truncated += one.Truncated;
+            merged.Rejected.AddRange(one.Rejected);
+
+            foreach (var t in one.Tasks)
+            {
+                // 同文件内去重：按 URL（解析器内部已按 URL 去重，这里再兜一层跨文件也不重复）
+                if (!seen.Add(t.Url)) continue;
+                t.RootFolder = folder;
+                merged.Tasks.Add(t);
+            }
+        }
+
+        _rawText = "";                      // 导入后大输入框留空（沿用 2026-10-31 的行为）
+        _parsed = merged;
+        // 单文件时保留「最近导入的文件名」给界面显示与旧逻辑兜底；多文件时清空，
+        // 因为归属已经记在任务级了，全局值再留着会误导。
+        ImportFolderName = files.Count == 1 ? SanitizeFolderName(files[0].FileName ?? "") : "";
+        // 无论单文件还是多文件，都记下「导入了哪些文件」——界面判断有没有导入过看它。
+        ImportedFileNames = files
+            .Select(f => SanitizeFolderName(f.FileName ?? ""))
+            .Where(n => n.Length > 0)
+            .ToList();
+        CurrentIndex = -1;
+        if (persist) Save();
+        Notify();
+        return (merged.Tasks.Count, merged.Rejected.Count, false);
+    }
 
     public void SetImportFolderName(string v, bool persist = true)
     {
