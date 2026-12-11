@@ -28,9 +28,8 @@ public static class DouyinAutoStatusText
     public static bool IsSettled(this DouyinAutoStatus s)
         => s is DouyinAutoStatus.Done or DouyinAutoStatus.Empty or DouyinAutoStatus.Failed;
 
-    /// <summary>算「成功」的两种：真下到了东西，或者确认这个页面本来就没有新东西。</summary>
-    public static bool IsOk(this DouyinAutoStatus s)
-        => s is DouyinAutoStatus.Done or DouyinAutoStatus.Empty;
+    /// <summary>只有真正抓到作品的 Done 才算成功；Empty 是零产出，单独统计。</summary>
+    public static bool IsOk(this DouyinAutoStatus s) => s == DouyinAutoStatus.Done;
 }
 
 /// <summary>一个待处理的目标（字段可变：跑批过程中原地更新）。</summary>
@@ -223,6 +222,8 @@ public sealed class DouyinAutoStore
         CurrentIndex >= 0 && CurrentIndex < _parsed.Tasks.Count ? _parsed.Tasks[CurrentIndex] : null;
 
     public int SettledCount => _parsed.Tasks.Count(t => t.Status.IsSettled());
+    public int SuccessCount => _parsed.Tasks.Count(t => t.Status.IsOk());
+    public int ZeroOutputCount => _parsed.Tasks.Count(t => t.Status == DouyinAutoStatus.Empty);
     public int FailedCount => _parsed.Tasks.Count(t => t.Status == DouyinAutoStatus.Failed);
     public int TotalAweme => _parsed.Tasks.Sum(t => t.AwemeCount);
     public int TotalQueued => _parsed.Tasks.Sum(t => t.Queued);
