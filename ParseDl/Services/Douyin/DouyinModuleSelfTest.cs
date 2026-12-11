@@ -357,9 +357,11 @@ public static class DouyinModuleSelfTest
             maxTargets: 3);
         // 名单数量上限已按用户裁定取消（2026-10-30「不再限制名单数量」），
         // ParseTargets 不再按 maxTargets 截断 —— 原「上限截断」用例随之失效。
-        // 这里改为钉住当前口径：即使传了 maxTargets，也照样全留、Truncated 恒 0。
+        // 这里只钉「4 条全留」。**不判 Truncated**：DouyinAutoStore 里那个 truncated
+        // 局部量从未被赋值、恒为 0，断言它等于 0 是恒真半边，等于没测
+        // （2026-12-11 独立复核指出）。
         Check("名单不再按 maxTargets 截断：4 条全留（2026-10-30 取消上限）",
-            truncated.Tasks.Count == 4 && truncated.Truncated == 0,
+            truncated.Tasks.Count == 4,
             truncated.Tasks.Count + "/" + truncated.Truncated);
 
         var labelTask = new DouyinAutoTask("x", "https://www.douyin.com/user/MS4wLjABAAAAabcdefghijklmn");
