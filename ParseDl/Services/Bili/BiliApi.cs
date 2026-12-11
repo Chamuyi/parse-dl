@@ -481,8 +481,18 @@ public sealed class BiliApi
             "/x/web-interface/view?" + (string.IsNullOrWhiteSpace(requestBvid)
                 ? ("aid=" + aid)
                 : ("bvid=" + Uri.EscapeDataString(requestBvid!) + (aid is null ? "" : ("&aid=" + aid)))), ct);
-        if (string.IsNullOrWhiteSpace(requestBvid) && data.TryGetProperty("bvid", out var bv))
-            requestBvid = bv.GetString() ?? "";
+        return ParseVideoInfo(data, bvid);
+    }
+
+    /// <summary>
+    /// 纯解析：view 的 data 节点 → BiliVideoInfo。
+    /// 自测直接喂 JSON，不经过网络；page/cid 必须按原顺序一一对应。
+    /// </summary>
+    internal static BiliVideoInfo ParseVideoInfo(JsonElement data, string? requestBvid)
+    {
+        var resolvedBvid = requestBvid;
+        if (string.IsNullOrWhiteSpace(resolvedBvid) && data.TryGetProperty("bvid", out var bv))
+            resolvedBvid = bv.GetString() ?? "";
 
         var pages = new List<BiliPart>();
         if (data.TryGetProperty("pages", out var pageArr) && pageArr.ValueKind == JsonValueKind.Array)
@@ -501,7 +511,7 @@ public sealed class BiliApi
 
         return new BiliVideoInfo
         {
-            Bvid = data.TryGetProperty("bvid", out var b) ? b.GetString() ?? (requestBvid ?? "") : (requestBvid ?? ""),
+            Bvid = data.TryGetProperty("bvid", out var b) ? b.GetString() ?? (resolvedBvid ?? "") : (resolvedBvid ?? ""),
             Aid = data.TryGetProperty("aid", out var a) ? a.GetInt64() : 0,
             Title = data.TryGetProperty("title", out var t) ? t.GetString() ?? "" : "",
             Desc = data.TryGetProperty("desc", out var d) ? d.GetString() ?? "" : "",
@@ -796,6 +806,84 @@ public static class BiliPlayInfoSelfTest
 
         sb.AppendLine();
         sb.AppendLine("BiliPlayInfo 合计: 通过 " + pass + ", 失败 " + fail);
+        return sb.ToString();
+    }
+}
+
+/// <summary>
+/// view → 分P/cid 纯解析自测。
+/// 判红机制：page/cid 顺序错位、缺字段默认值错、stats/owner 映射错，
+/// 都会在对应 Check 处变成 FAIL；另带「缺 pages / 缺 cid」负控制。
+/// </summary>
+public static class BiliVideoInfoSelfTest
+{
+    public static string Run()
+    {
+        var sb = new StringBuilder();
+        var pass = 0;
+        var fail = 0;
+        void Check(string name, bool ok, string detail = "")
+        {
+            if (ok) { pass++; sb.AppendLine("  PASS  " + name); }
+            else { fail++; sb.AppendLine("  FAIL  " + name + "  " + detail); }
+        }
+
+        BiliVideoInfo Parse(string json, string? requestBvid = null)
+        {
+            using var doc = JsonDocument.Parse(json);
+            return BiliApi.ParseVideoInfo(doc.RootElement, requestBvid);
+        }
+
+        var info = Parse("""
+        {
+          "bvid": "BV1xx411c7mD",
+          "aid": 170001,
+          "title": "标题",
+          "desc": "简介",
+          "pic": "https://i/cover.jpg",
+          "pubdate": 1700000000,
+          "duration": 120,
+          "owner": { "mid": 42, "name": "UP主" },
+          "stat": { "view": 10, "like": 2, "coin": 1, "favorite": 3, "share": 4, "reply": 5, "danmaku": 6 },
+          "tname": "游戏",
+          "pages": [
+            { "page": 1, "part": "P1", "duration": 30, "cid": 1001 },
+            { "page": 2, "part": "P2", "duration": 60, "cid": 1002 },
+            { "page": 3, "part": "P3", "duration": 45, "cid": 1003 }
+          ]
+        }
+        """);
+
+        Check("view 基本字段", info.Bvid == "BV1xx411c7mD" && info.Aid == 170001 && info.Title == "标题");
+        Check("view 描述/封面", info.Desc == "简介" && info.Cover == "https://i/cover.jpg");
+        Check("view 时间/总时长", info.PubDateUnix == 1700000000 && info.DurationSec == 120);
+        Check("view UP 主", info.OwnerMid == 42 && info.OwnerName == "UP主");
+        Check("view 统计量",
+            info.ViewCount == 10 && info.LikeCount == 2 && info.CoinCount == 1
+            && info.FavCount == 3 && info.ShareCount == 4 && info.ReplyCount == 5
+            && info.DanmakuCount == 6);
+        Check("view 分区", info.Tname == "游戏");
+        Check("分P 数量", info.Pages.Count == 3, info.Pages.Count.ToString());
+        Check("分P page/cid 顺序一一对应（负控制：不能串位）",
+            info.Pages[0].Page == 1 && info.Pages[0].Cid == "1001"
+            && info.Pages[1].Page == 2 && info.Pages[1].Cid == "1002"
+            && info.Pages[2].Page == 3 && info.Pages[2].Cid == "1003",
+            string.Join(";", info.Pages.Select(p => p.Page + "=" + p.Cid)));
+        Check("分P 标题/时长",
+            info.Pages[0].Title == "P1" && info.Pages[0].DurationSec == 30
+            && info.Pages[2].Title == "P3" && info.Pages[2].DurationSec == 45);
+
+        var noPages = Parse("""{ "bvid": "BV1fallback", "aid": 1, "title": "无分P" }""");
+        Check("缺 pages 返回空列表（负控制）", noPages.Pages.Count == 0);
+
+        var noCid = Parse("""{ "bvid": "BV1nocid", "pages": [{ "page": 1, "part": "P1", "duration": 1 }] }""");
+        Check("缺 cid 返回 null（负控制）", noCid.Pages.Count == 1 && noCid.Pages[0].Cid is null);
+
+        var fallback = Parse("""{ "aid": 2, "pages": [] }""", "BV1request");
+        Check("data 无 bvid 时用请求 bvid 兜底", fallback.Bvid == "BV1request");
+
+        sb.AppendLine();
+        sb.AppendLine("BiliVideoInfo 合计: 通过 " + pass + ", 失败 " + fail);
         return sb.ToString();
     }
 }

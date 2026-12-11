@@ -209,6 +209,8 @@ public partial class App : Application
                     + ParseDl.Services.Bili.BiliDownloadPlanSelfTest.Run()
                     + Environment.NewLine + "===== B 站 playurl 解析自测 =====" + Environment.NewLine
                     + ParseDl.Services.Bili.BiliPlayInfoSelfTest.Run()
+                    + Environment.NewLine + "===== B 站 view 分P 自测 =====" + Environment.NewLine
+                    + ParseDl.Services.Bili.BiliVideoInfoSelfTest.Run()
                     + Environment.NewLine + "===== B 站链接解析自测 =====" + Environment.NewLine
                     + ParseDl.Services.Bili.BiliLinkSelfTest.Run()
                     + Environment.NewLine + "===== B 站 WBI 签名自测 =====" + Environment.NewLine
