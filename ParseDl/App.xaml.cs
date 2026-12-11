@@ -225,6 +225,10 @@ public partial class App : Application
                     // 原来这个方法写好了但**没接进来**，等于白写。
                     + Environment.NewLine + "===== X 时间线解析自测 =====" + Environment.NewLine
                     + ParseDl.Services.X.XApiSelfTest.Run()
+                    + Environment.NewLine + "===== X 主页自测 =====" + Environment.NewLine
+                    + ParseDl.Services.X.XHomeSelfTest.Run()
+                    + Environment.NewLine + "===== 主题色自测 =====" + Environment.NewLine
+                    + ParseDl.Services.AccentSelfTest.Run()
                     + Environment.NewLine + "===== 开发版目录锁自测 =====" + Environment.NewLine
                     + DirLockSelfTest();
                 var outPath = System.IO.Path.Combine(realDataDir, "selftest.txt");
