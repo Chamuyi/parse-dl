@@ -122,9 +122,12 @@ public sealed class BiliLedger
     /// <summary>这条键组在不在台账里（pending 与 done 都算）。</summary>
     public bool Contains(string bvid, long cid)
     {
-        var h = HashOf(bvid, cid);
-        lock (_records) return _records.ContainsKey(h);
+        lock (_records) return ContainsIn(_records, bvid, cid);
     }
+
+    /// <summary>纯判重核心：调用方持锁；自测用本地字典验证 pending/done 都算已处理。</summary>
+    internal static bool ContainsIn(IReadOnlyDictionary<string, BiliDownloadRecord> records, string bvid, long cid)
+        => records.ContainsKey(HashOf(bvid, cid));
 
     /// <summary>这条键组是不是已经下完了。</summary>
     public bool IsDone(string bvid, long cid)
@@ -272,39 +275,50 @@ public sealed class BiliLedger
 
     private void Upsert(string bvid, long cid, string? title, string? author, BiliLedgerState state)
     {
-        var h = HashOf(bvid, cid);
-        BiliDownloadRecord? toWrite = null;
+        BiliDownloadRecord? toWrite;
         lock (_records)
         {
-            if (_records.TryGetValue(h, out var exist))
-            {
-                // 已经是 done 的不要退回 pending（重下同一分 P 不该让状态倒退）
-                if (exist.IsDone && state == BiliLedgerState.Pending) return;
-                exist.State = state;
-                exist.At = DateTimeOffset.Now.ToUnixTimeMilliseconds();
-                if (!string.IsNullOrEmpty(title)) exist.Title = title;
-                if (!string.IsNullOrEmpty(author)) exist.Author = author;
-                toWrite = exist;
-            }
-            else
-            {
-                var rec = new BiliDownloadRecord
-                {
-                    HashId = h,
-                    Bvid = (bvid ?? "").Trim(),
-                    Cid = cid,
-                    At = DateTimeOffset.Now.ToUnixTimeMilliseconds(),
-                    Title = title,
-                    Author = author,
-                    State = state,
-                };
-                _records[h] = rec;
-                toWrite = rec;
-            }
+            toWrite = ApplyUpsert(_records, bvid, cid, title, author, state,
+                DateTimeOffset.Now.ToUnixTimeMilliseconds());
         }
         // 追加一行即可（last-write-wins），不整份重写
         if (toWrite is not null) AppendLine(toWrite);
         try { Changed?.Invoke(); } catch { }
+    }
+
+    /// <summary>
+    /// 纯状态机核心：新记录入表；已 done 的记录拒绝退回 pending；
+    /// 非空标题/作者才覆盖旧值。返回要追加的记录，null = 本次不应写盘。
+    /// </summary>
+    internal static BiliDownloadRecord? ApplyUpsert(
+        IDictionary<string, BiliDownloadRecord> records,
+        string bvid, long cid, string? title, string? author,
+        BiliLedgerState state, long now)
+    {
+        var h = HashOf(bvid, cid);
+        if (records.TryGetValue(h, out var exist))
+        {
+            // 已经是 done 的不要退回 pending（重下同一分 P 不该让状态倒退）
+            if (exist.IsDone && state == BiliLedgerState.Pending) return null;
+            exist.State = state;
+            exist.At = now;
+            if (!string.IsNullOrEmpty(title)) exist.Title = title;
+            if (!string.IsNullOrEmpty(author)) exist.Author = author;
+            return exist;
+        }
+
+        var rec = new BiliDownloadRecord
+        {
+            HashId = h,
+            Bvid = (bvid ?? "").Trim(),
+            Cid = cid,
+            At = now,
+            Title = title,
+            Author = author,
+            State = state,
+        };
+        records[h] = rec;
+        return rec;
     }
 
     /// <summary>清空台账（设置页「清空下载历史」用）。</summary>
@@ -539,6 +553,69 @@ public sealed class BiliLedger
         }
 
         sb.AppendLine("B 站台账 合计: 通过 " + pass + ", 失败 " + fail);
+        return sb.ToString();
+    }
+}
+
+/// <summary>
+/// 台账判重/状态自测：只测纯状态机，不碰 AppPaths 或真实台账文件。
+/// 判红机制：哈希/Contains 错、新记录不落表、pending→done 不原地更新、
+/// done 被回退成 pending、空标题抹掉旧值，都会在对应 Check 处变成 FAIL。
+/// </summary>
+public static class BiliLedgerStateSelfTest
+{
+    public static string Run()
+    {
+        var sb = new StringBuilder();
+        var pass = 0;
+        var fail = 0;
+        void Check(string name, bool ok, string detail = "")
+        {
+            if (ok) { pass++; sb.AppendLine("  PASS  " + name); }
+            else { fail++; sb.AppendLine("  FAIL  " + name + "  " + detail); }
+        }
+
+        var records = new Dictionary<string, BiliDownloadRecord>(StringComparer.Ordinal);
+        const string bv = "BV1xx411c7mD";
+        const long cid = 123;
+
+        var h = BiliLedger.HashOf(bv, cid);
+        Check("台账键：同 BV/cid 稳定", h == BiliLedger.HashOf("  bv1xx411c7mD  ", cid));
+        Check("台账键：不同 cid 必须不同", h != BiliLedger.HashOf(bv, cid + 1));
+        Check("空台账 Contains=false", !BiliLedger.ContainsIn(records, bv, cid));
+
+        var pending = BiliLedger.ApplyUpsert(records, bv, cid, "标题A", "作者A",
+            BiliLedgerState.Pending, 1000);
+        Check("MarkPending 核心：新记录落表",
+            pending is not null && records.Count == 1 && pending.State == BiliLedgerState.Pending
+            && !pending.IsDone);
+        Check("MarkPending 核心：可读键组完整",
+            pending is not null && pending.Bvid == bv && pending.Cid == cid
+            && pending.Title == "标题A" && pending.Author == "作者A");
+        Check("Contains：pending 也算已处理（防重复提交）",
+            BiliLedger.ContainsIn(records, bv, cid) && !BiliLedger.ContainsIn(records, bv, cid + 1));
+
+        var done = BiliLedger.ApplyUpsert(records, bv, cid, null, "作者B",
+            BiliLedgerState.Done, 2000);
+        Check("MarkDone 核心：pending→done 原地更新",
+            done is not null && records.Count == 1 && done.IsDone && done.At == 2000);
+        Check("MarkDone：空标题不抹旧值，非空作者更新",
+            done is not null && done.Title == "标题A" && done.Author == "作者B");
+
+        var regressed = BiliLedger.ApplyUpsert(records, bv, cid, "倒退标题", "倒退作者",
+            BiliLedgerState.Pending, 3000);
+        Check("done 不回退 pending（负控制）",
+            regressed is null && done is not null && done.IsDone && done.At == 2000
+            && done.Title == "标题A");
+
+        var other = BiliLedger.ApplyUpsert(records, bv, cid + 1, "另一P", null,
+            BiliLedgerState.Done, 4000);
+        Check("不同 cid 独立记录",
+            other is not null && records.Count == 2
+            && BiliLedger.ContainsIn(records, bv, cid + 1));
+
+        sb.AppendLine();
+        sb.AppendLine("B 站台账状态 合计: 通过 " + pass + ", 失败 " + fail);
         return sb.ToString();
     }
 }

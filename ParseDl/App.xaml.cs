@@ -202,6 +202,8 @@ public partial class App : Application
                     // 迁移端到端，每条都带负控制。
                     + Environment.NewLine + "===== B 站台账自测 =====" + Environment.NewLine
                     + ParseDl.Services.Bili.BiliLedger.SelfTest()
+                    + Environment.NewLine + "===== B 站台账状态自测 =====" + Environment.NewLine
+                    + ParseDl.Services.Bili.BiliLedgerStateSelfTest.Run()
                     + ParseDl.Services.Bili.BiliSubtitleService.SelfTest()
                     + Environment.NewLine + "===== B 站选流决策自测 =====" + Environment.NewLine
                     + ParseDl.Services.Bili.BiliDownloadPlanSelfTest.Run()
