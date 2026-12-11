@@ -209,6 +209,8 @@ public partial class App : Application
                     + ParseDl.Services.Bili.BiliConfigSelfTest.Run()
                     + Environment.NewLine + "===== B 站命名模板自测 =====" + Environment.NewLine
                     + ParseDl.Services.Bili.BiliTemplateSelfTest.Run()
+                    + Environment.NewLine + "===== B 站附加文件自测 =====" + Environment.NewLine
+                    + ParseDl.Services.Bili.BiliAdditionalSelfTest.Run()
                     + Environment.NewLine + "===== 动态照片合成自测 =====" + Environment.NewLine
                     + ParseDl.Services.Douyin.MotionPhoto.SelfTest()
                     + Environment.NewLine + "===== X 关注列表解析自测 =====" + Environment.NewLine
