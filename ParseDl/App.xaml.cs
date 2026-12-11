@@ -199,6 +199,8 @@ public partial class App : Application
                     + Environment.NewLine + "===== B 站台账自测 =====" + Environment.NewLine
                     + ParseDl.Services.Bili.BiliLedger.SelfTest()
                     + ParseDl.Services.Bili.BiliSubtitleService.SelfTest()
+                    + Environment.NewLine + "===== B 站选流决策自测 =====" + Environment.NewLine
+                    + ParseDl.Services.Bili.BiliDownloadPlanSelfTest.Run()
                     + Environment.NewLine + "===== 动态照片合成自测 =====" + Environment.NewLine
                     + ParseDl.Services.Douyin.MotionPhoto.SelfTest()
                     + Environment.NewLine + "===== X 关注列表解析自测 =====" + Environment.NewLine
