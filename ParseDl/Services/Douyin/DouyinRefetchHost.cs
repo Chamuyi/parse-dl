@@ -32,8 +32,14 @@ namespace ParseDl.Services.Douyin;
 public static class DouyinRefetchHost
 {
     private static WebView2? _web;
+    private static Grid? _host;
     private static Task<bool>? _init;
     private static readonly SemaphoreSlim _gate = new(1, 1);
+    private static readonly List<WebView2> _pageViews = new();
+    private static readonly object _pageViewsLock = new();
+
+    /// <summary>profile 被重置后通知页面丢掉「已就绪」状态，下次进来重新建 WebView。</summary>
+    public static event Action? ProfileReset;
 
     /// <summary>等待中的目标作品 id（空 = 没人等）。</summary>
     private static string _target = "";
@@ -46,6 +52,7 @@ public static class DouyinRefetchHost
     /// <summary>把隐藏 WebView 挂进宿主容器（主窗口启动时调一次）。</summary>
     public static void Attach(Grid host)
     {
+        _host = host;
         try
         {
             var web = new WebView2
@@ -59,6 +66,53 @@ public static class DouyinRefetchHost
         catch (Exception ex)
         {
             Aria2Engine.Log("[取址] 隐藏浏览器挂载失败：" + ex.Message);
+        }
+    }
+
+    /// <summary>登记一个抖音页面持有的 WebView2，供「重置浏览器数据」时统一关闭。</summary>
+    public static void RegisterPageView(WebView2 web)
+    {
+        if (web is null) return;
+        lock (_pageViewsLock)
+        {
+            if (!_pageViews.Contains(web)) _pageViews.Add(web);
+        }
+    }
+
+    /// <summary>
+    /// 重置 WebView2 profile 前调用：关闭抖音页面与隐藏取址浏览器，
+    /// 释放默认 user data folder 的文件锁；隐藏取址控件会重建，页面下次初始化时重连。
+    /// </summary>
+    public static void CloseAllViewsForReset()
+    {
+        List<WebView2> views;
+        lock (_pageViewsLock)
+        {
+            views = _pageViews.ToList();
+            _pageViews.Clear();
+        }
+
+        var hidden = _web;
+        if (hidden is not null && !views.Contains(hidden)) views.Add(hidden);
+
+        foreach (var web in views)
+        {
+            try { web.Close(); } catch { }
+        }
+
+        _init = null;
+        try { _waiter?.TrySetResult(false); } catch { }
+        _waiter = null;
+        _target = "";
+        lock (_hits) _hits.Clear();
+
+        try { ProfileReset?.Invoke(); } catch { }
+
+        // 隐藏取址控件用新的 WebView2 实例，避免 Close 后控件不可复用。
+        if (hidden is not null && _host is not null)
+        {
+            try { _host.Children.Remove(hidden); } catch { }
+            Attach(_host);
         }
     }
 

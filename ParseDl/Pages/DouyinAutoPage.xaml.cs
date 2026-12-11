@@ -37,6 +37,8 @@ public sealed partial class DouyinAutoPage : Page
     private bool _built;
     private bool _ready;
     private bool _busy;
+    /// <summary>跑批结束后的显式停止原因（目前用于「连续零产出疑似风控」）。</summary>
+    private string _runStopNotice = "";
     private bool? _wideLayout;
     private DouyinAutoCollector? _collector;
 
@@ -66,6 +68,13 @@ public sealed partial class DouyinAutoPage : Page
         // 它持有的 WebView2 一起销毁 → 抓取循环（靠 ExecuteScriptAsync 滚页）直接断掉。
         // Required = 实例永不回收，切走再回来还是同一个页面、同一个 WebView2。
         NavigationCacheMode = Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Required;
+
+        // profile 被重置后，旧 WebView2 已关闭；丢掉 ready 状态，回来时重新初始化。
+        DouyinRefetchHost.ProfileReset += () =>
+        {
+            _ready = false;
+            _collector = null;
+        };
     }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
@@ -178,6 +187,7 @@ public sealed partial class DouyinAutoPage : Page
         // 抓取直接中断。所以已就绪就立刻返回。
         if (_ready && Web.CoreWebView2 is not null) return;
 
+        DouyinRefetchHost.RegisterPageView(Web);
         try
         {
             await Web.EnsureCoreWebView2Async();
@@ -348,12 +358,15 @@ public sealed partial class DouyinAutoPage : Page
         var parts = new List<string>
         {
             "已完成 " + _auto.SettledCount + " / " + _auto.Total,
+            "成功 " + _auto.SuccessCount,
+            "零产出 " + _auto.ZeroOutputCount,
+            "失败 " + _auto.FailedCount,
         };
-        if (_auto.FailedCount > 0) parts.Add("失败 " + _auto.FailedCount);
         parts.Add("收集 " + _auto.TotalAweme + " 个作品");
         parts.Add("提交 " + _auto.TotalQueued + " 个媒体");
         if (_auto.TotalSkipped > 0) parts.Add("跳过已下载 " + _auto.TotalSkipped);
         if (_auto.Running) parts.Add("运行中…");
+        else if (_runStopNotice.Length > 0) parts.Add(_runStopNotice);
         ProgressText.Text = string.Join(" · ", parts);
     }
 
@@ -754,7 +767,9 @@ public sealed partial class DouyinAutoPage : Page
             list.Children.Add(BuildTaskRow(i + 1, t, i == _auto.CurrentIndex));
         }
         TaskCardHost.Children.Add(UiKit.SectionCard("任务队列", list,
-            "已完成 " + _auto.SettledCount + " / " + _auto.Total));
+            "已完成 " + _auto.SettledCount + " / " + _auto.Total +
+            " · 成功 " + _auto.SuccessCount + " · 零产出 " + _auto.ZeroOutputCount +
+            " · 失败 " + _auto.FailedCount));
     }
 
     private static FrameworkElement BuildTaskRow(int index, DouyinAutoTask t, bool current)
@@ -949,9 +964,11 @@ public sealed partial class DouyinAutoPage : Page
         };
 
         _busy = true;
+        _runStopNotice = "";
         RefreshToolbar();
         _auto.Start();
         AppendLog("开始跑批：" + _auto.Total + " 个目标");
+        var zeroOutputStreak = 0;
 
         try
         {
@@ -959,6 +976,28 @@ public sealed partial class DouyinAutoPage : Page
             {
                 await RunOneAsync();
                 if (!_auto.Running) break;
+
+                // **连续 5 个目标零产出 = 疑似风控**（2026-12-12 实测：
+                // WebView2 指纹被封后页面仍能打开，但所有接口只回「服务异常」，
+                // 旧汇总把它们算成「完成/失败 0」，会静默跑完剩余目标）。
+                // 只统计 Empty，不把 Failed 混进来：网络/解析失败是另一类问题。
+                if (_auto.Current?.Status == DouyinAutoStatus.Empty)
+                {
+                    zeroOutputStreak++;
+                    if (zeroOutputStreak >= 5)
+                    {
+                        _runStopNotice = "疑似风控：连续 5 个目标零产出，已自动停止";
+                        AppendLog("⚠ " + _runStopNotice + "。建议到设置页执行「重置浏览器数据」后再试。");
+                        _auto.Stop();
+                        RefreshToolbar();
+                        break;
+                    }
+                }
+                else
+                {
+                    zeroOutputStreak = 0;
+                }
+
                 _auto.Advance();
                 // **每轮都补查一次台账**（2026-10-30 修）：完成事件可能丢（进程退出、任务被删），
                 // 不能只靠 DownloadStore 的完成钩子。这里拿 aria2 的实时状态对一遍，
@@ -973,8 +1012,10 @@ public sealed partial class DouyinAutoPage : Page
             _busy = false;
             RefreshToolbar();
             AppendLog("跑批结束：完成 " + _auto.SettledCount + "/" + _auto.Total +
+                "，成功 " + _auto.SuccessCount + "，零产出 " + _auto.ZeroOutputCount +
                 "，失败 " + _auto.FailedCount + "，收集 " + _auto.TotalAweme +
-                " 个作品，提交 " + _auto.TotalQueued + " 个媒体");
+                " 个作品，提交 " + _auto.TotalQueued + " 个媒体" +
+                (_runStopNotice.Length > 0 ? "；" + _runStopNotice : ""));
         }
     }
 

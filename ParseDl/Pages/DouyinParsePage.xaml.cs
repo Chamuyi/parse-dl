@@ -48,6 +48,7 @@ public sealed partial class DouyinParsePage : Page
 
     private readonly DouyinStore _store = DouyinStore.Instance;
     private bool _ready;
+    private bool _webNeedsReinit;
     private bool _loading;
     private bool? _wideLayout;
     private DouyinAutoScroller? _autoScroller;
@@ -77,6 +78,13 @@ public sealed partial class DouyinParsePage : Page
         // **页面常驻缓存**（2026-11-01 用户要求「切去下载管理看一眼再回来，不要刷新，继续用」）。
         // 与「抖音自动下载」页同一套做法：实例永不回收，WebView2 与已抓到的结果都留着。
         NavigationCacheMode = Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Required;
+
+        // profile 被重置后，旧 WebView2 已关闭；下次进页面重建。
+        DouyinRefetchHost.ProfileReset += () =>
+        {
+            _ready = false;
+            _webNeedsReinit = true;
+        };
     }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
@@ -94,6 +102,12 @@ public sealed partial class DouyinParsePage : Page
             UrlBox.Text = string.IsNullOrEmpty(_store.LastUrl) ? DouyinUrl.HomeUrl : _store.LastUrl;
             BuildActionBar();
             BuildOptionBar();
+            _ = InitWebAsync();
+        }
+
+        else if (_webNeedsReinit)
+        {
+            _webNeedsReinit = false;
             _ = InitWebAsync();
         }
 
@@ -176,6 +190,7 @@ public sealed partial class DouyinParsePage : Page
 
     private async Task InitWebAsync()
     {
+        DouyinRefetchHost.RegisterPageView(Web);
         try
         {
             await Web.EnsureCoreWebView2Async();

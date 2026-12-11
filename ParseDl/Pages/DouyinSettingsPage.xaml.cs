@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -70,6 +72,7 @@ public sealed partial class DouyinSettingsPage : Page
     private TemplateEditor? _templateEditor;
     private TemplateField? _dirField;
     private TemplateField? _nameField;
+    private bool _resetWebBusy;
 
     public DouyinSettingsPage()
     {
@@ -396,6 +399,28 @@ public sealed partial class DouyinSettingsPage : Page
         row.Children.Add(status);
         panel.Children.Add(row);
 
+        panel.Children.Add(new TextBlock
+        {
+            Text = "重置浏览器数据",
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 8, 0, 0),
+        });
+        panel.Children.Add(new TextBlock
+        {
+            Text = "先备份并改名当前 WebView2 profile，再重建。会丢失抖音/B站/X全部登录态；跑批/下载进行中请先停止。",
+            FontSize = 12,
+            Opacity = 0.6,
+            TextWrapping = TextWrapping.Wrap,
+        });
+        var webRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var resetWebBtn = new Button { Content = "重置浏览器数据", MinWidth = 140 };
+        var webStatus = new TextBlock { FontSize = 12, Opacity = 0.75, VerticalAlignment = VerticalAlignment.Center };
+        resetWebBtn.Click += async (_, _) => await ResetWebViewProfileAsync(resetWebBtn, webStatus);
+        webRow.Children.Add(resetWebBtn);
+        webRow.Children.Add(webStatus);
+        panel.Children.Add(webRow);
+
         return UiKit.SectionCard("高级", panel);
     }
 
@@ -469,5 +494,135 @@ public sealed partial class DouyinSettingsPage : Page
             if (c.SelectedIndex >= 0) onChange(c.SelectedIndex);
         };
         return c;
+    }
+
+    // ── 浏览器数据重置 ─────────────────────────────────────────
+
+    /// <summary>
+    /// 重置 WebView2 的默认 user data folder：先把整个 profile 改名成 .bak-时间戳
+    /// （不删除），再建一个空目录让 WebView2 下次启动时重建。
+    /// 会清掉抖音/B站/X 共用的全部登录态。
+    /// </summary>
+    private async Task ResetWebViewProfileAsync(Button button, TextBlock status)
+    {
+        if (_resetWebBusy) return;
+        _resetWebBusy = true;
+        button.IsEnabled = false;
+        try
+        {
+            if (DouyinAutoStore.Instance.Running)
+            {
+                await ShowInfoAsync("跑批进行中", "请先停止跑批，再重置浏览器数据。");
+                return;
+            }
+
+            var first = new ContentDialog
+            {
+                XamlRoot = XamlRoot,
+                Title = "重置浏览器数据？",
+                Content = "会丢失抖音/B站/X 全部登录态。\n\n" +
+                          "程序会先把当前 WebView2 profile 改名备份，再重建；不会删除备份。\n" +
+                          "跑批或下载进行中请先停止。",
+                PrimaryButtonText = "继续",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+            };
+            if (await first.ShowAsync() != ContentDialogResult.Primary) return;
+
+            var second = new ContentDialog
+            {
+                XamlRoot = XamlRoot,
+                Title = "最后确认",
+                Content = "当前 profile 将被改名备份，然后重建。\n" +
+                          "确认后会退出抖音/B站/X 的登录态；不确认则不会改动任何文件。",
+                PrimaryButtonText = "确认重置",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+            };
+            if (await second.ShowAsync() != ContentDialogResult.Primary) return;
+
+            status.Text = "正在关闭内嵌浏览器…";
+            DouyinRefetchHost.CloseAllViewsForReset();
+            await Task.Delay(400);
+
+            var profile = WebViewProfileDir();
+            if (!Directory.Exists(profile))
+            {
+                status.Text = "未找到 WebView2 数据目录（可能已重置过）";
+                return;
+            }
+
+            var backup = NextBackupPath(profile);
+            Exception? last = null;
+            var moved = false;
+            for (var i = 0; i < 12; i++)
+            {
+                try
+                {
+                    Directory.Move(profile, backup);
+                    moved = true;
+                    break;
+                }
+                catch (IOException ex) { last = ex; }
+                catch (UnauthorizedAccessException ex) { last = ex; }
+                await Task.Delay(250);
+            }
+
+            if (!moved)
+            {
+                status.Text = "备份失败：浏览器数据仍被占用。请完全退出程序后重开设置页再试（本次未删除数据）";
+                Aria2Engine.Log("[DouyinSettings] 重置 WebView2 失败：" + (last?.Message ?? "未知"));
+                return;
+            }
+
+            Directory.CreateDirectory(profile);
+            status.Text = "已备份到 " + Path.GetFileName(backup) + "；新 profile 已重建，登录态已清空";
+            Aria2Engine.Log("[DouyinSettings] 已重置 WebView2：备份=" + backup);
+        }
+        catch (Exception ex)
+        {
+            status.Text = "重置失败：" + ex.Message;
+            Aria2Engine.Log("[DouyinSettings] 重置异常：" + ex);
+        }
+        finally
+        {
+            _resetWebBusy = false;
+            button.IsEnabled = true;
+        }
+    }
+
+    private async Task ShowInfoAsync(string title, string text)
+    {
+        var dlg = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = title,
+            Content = text,
+            CloseButtonText = "知道了",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        await dlg.ShowAsync();
+    }
+
+    private static string WebViewProfileDir()
+    {
+        var processPath = Environment.ProcessPath;
+        var exeName = string.IsNullOrWhiteSpace(processPath)
+            ? "解析下载器.exe"
+            : Path.GetFileName(processPath);
+        return Path.Combine(AppContext.BaseDirectory, exeName + ".WebView2");
+    }
+
+    private static string NextBackupPath(string profile)
+    {
+        var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+        var path = profile + ".bak-" + stamp;
+        var i = 2;
+        while (Directory.Exists(path))
+        {
+            path = profile + ".bak-" + stamp + "-" + i;
+            i++;
+        }
+        return path;
     }
 }
