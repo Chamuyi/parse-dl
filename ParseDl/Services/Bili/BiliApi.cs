@@ -552,6 +552,15 @@ public sealed class BiliApi
             ["fourk"] = "1",
         }, ct);
 
+        return ParsePlayInfo(data, cid);
+    }
+
+    /// <summary>
+    /// 纯解析：playurl 的 data 节点 → BiliPlayInfo。
+    /// 自测直接喂 JSON，不经过网络；dash 存在时 durl 必须忽略。
+    /// </summary>
+    internal static BiliPlayInfo ParsePlayInfo(JsonElement data, long cid)
+    {
         // support_formats 里那一份才是 B 站自己怎么说这一档的，优先用它
         var labels = QualityLabelsByQn(data);
 
@@ -699,5 +708,94 @@ public sealed class BiliApi
             "av01" => "AV1",
             _ => "",
         };
+    }
+}
+
+/// <summary>
+/// playurl → BiliStream 纯解析自测。
+/// 判红机制：dash/durl 优先级、baseUrl/base_url/backupUrl 取值、编码/档位标签、
+/// 视频/音频排序任一写错，对应 Check 就会 FAIL。
+/// </summary>
+public static class BiliPlayInfoSelfTest
+{
+    public static string Run()
+    {
+        var sb = new StringBuilder();
+        var pass = 0;
+        var fail = 0;
+        void Check(string name, bool ok, string detail = "")
+        {
+            if (ok) { pass++; sb.AppendLine("  PASS  " + name); }
+            else { fail++; sb.AppendLine("  FAIL  " + name + "  " + detail); }
+        }
+
+        BiliPlayInfo Parse(string json, long cid = 123)
+        {
+            using var doc = JsonDocument.Parse(json);
+            return BiliApi.ParsePlayInfo(doc.RootElement, cid);
+        }
+
+        var dash = Parse("""
+        {
+          "support_formats": [
+            { "quality": 80, "new_description": "1080P" },
+            { "quality": 64, "display_desc": "720P" }
+          ],
+          "quality": 32,
+          "dash": {
+            "video": [
+              { "id": 80, "baseUrl": "https://v/80-avc.mp4", "codecs": "avc1.640032", "size": 100, "bandwidth": 3000 },
+              { "id": 80, "base_url": "https://v/80-hevc.mp4", "codecs": "hev1.1.6", "size": 90, "bandwidth": 2000 },
+              { "id": 64, "baseUrl": "", "backupUrl": ["https://backup/64.mp4"], "codecs": "av01.0.17M", "size": 80, "bandwidth": 1500 }
+            ],
+            "audio": [
+              { "id": 30216, "baseUrl": "https://a/30216.m4a", "bandwidth": 64000 },
+              { "id": 30280, "baseUrl": "https://a/30280.m4a", "bandwidth": 320000 }
+            ]
+          },
+          "durl": [{ "url": "https://legacy/wrong.mp4", "size": 1 }]
+        }
+        """);
+        Check("dash 被识别且保留 cid", dash.IsDash && dash.Cid == 123);
+        Check("dash 视频条数", dash.Videos.Count == 3, dash.Videos.Count.ToString());
+        Check("dash 存在时 durl 必须忽略（负控制）",
+            dash.Videos.All(v => !v.Url.Contains("legacy/wrong")));
+        Check("baseUrl 优先", dash.Videos[0].Url == "https://v/80-avc.mp4", dash.Videos[0].Url);
+        Check("base_url 兜底", dash.Videos[1].Url == "https://v/80-hevc.mp4", dash.Videos[1].Url);
+        Check("backupUrl 兜底", dash.Videos[2].Url == "https://backup/64.mp4", dash.Videos[2].Url);
+        Check("support_formats 标签优先",
+            dash.Videos[0].QualityLabel == "1080P" && dash.Videos[2].QualityLabel == "720P",
+            dash.Videos[0].QualityLabel + "/" + dash.Videos[2].QualityLabel);
+        Check("codecs 编码族映射",
+            dash.Videos[0].Codec == "AVC" && dash.Videos[1].Codec == "HEVC" && dash.Videos[2].Codec == "AV1");
+        Check("size/bandwidth 落到流",
+            dash.Videos[0].SizeBytes == 100 && dash.Videos[0].Bitrate == 3000);
+        Check("音频按码率降序",
+            dash.Audios.Count == 2 && dash.Audios[0].QualityId == 30280 && dash.Audios[1].QualityId == 30216,
+            string.Join(",", dash.Audios.Select(a => a.QualityId)));
+        Check("视频按 qn 降序",
+            dash.Videos[0].QualityId == 80 && dash.Videos[^1].QualityId == 64,
+            string.Join(",", dash.Videos.Select(v => v.QualityId)));
+
+        var durl = Parse("""
+        {
+          "support_formats": [{ "quality": 32, "quality_desc": "480P" }],
+          "quality": 32,
+          "durl": [
+            { "url": "https://legacy/1.mp4", "size": 11 },
+            { "url": "https://legacy/2.mp4", "size": 22 }
+          ]
+        }
+        """);
+        Check("无 dash 时走 durl", !durl.IsDash && durl.Videos.Count == 2 && durl.Audios.Count == 0);
+        Check("durl 共用 quality 且标签来自 support_formats",
+            durl.Videos.All(v => v.QualityId == 32 && v.QualityLabel == "480P"),
+            string.Join(",", durl.Videos.Select(v => v.QualityLabel)));
+        Check("durl 保留 url/size",
+            durl.Videos[0].Url == "https://legacy/1.mp4" && durl.Videos[1].SizeBytes == 22);
+
+        sb.AppendLine();
+        sb.AppendLine("BiliPlayInfo 合计: 通过 " + pass + ", 失败 " + fail);
+        return sb.ToString();
     }
 }
